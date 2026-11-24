@@ -826,6 +826,16 @@ ABSL_CONST_INIT thread_local bool mutex_locked = false;
 }
 
 - (void)updateAudioSessionAfterEvent {
+  // With no activation through this class, the app manages the audio
+  // session's activation itself. Deactivating here would interrupt its audio,
+  // tell other apps to resume, and stop a running audio engine before the
+  // delegates hear of the event. At an interruption end and after a media
+  // services reset the system has already deactivated the session, so there
+  // is nothing to undo either.
+  if (self.activationCount == 0) {
+    RTCLog(@"Leaving the session activation to the app, activation count is 0");
+    return;
+  }
   BOOL shouldActivate = self.activationCount > 0;
   AVAudioSessionSetActiveOptions options = shouldActivate ?
       0 :
