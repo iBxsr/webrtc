@@ -881,9 +881,13 @@ public class PeerConnection {
 
   private final List<MediaStream> localStreams = new ArrayList<>();
   private final long nativePeerConnection;
-  private List<RtpSender> senders = new ArrayList<>();
-  private List<RtpReceiver> receivers = new ArrayList<>();
-  private List<RtpTransceiver> transceivers = new ArrayList<>();
+  // Every RtpSender, RtpReceiver and RtpTransceiver this peer connection has handed out, by the
+  // pointer of the native object it wraps. There is one Java object per native object, and it is
+  // disposed only with the peer connection, so it stays usable for as long as the peer
+  // connection does.
+  private final Map<Long, RtpSender> senders = new HashMap<>();
+  private final Map<Long, RtpReceiver> receivers = new HashMap<>();
+  private final Map<Long, RtpTransceiver> transceivers = new HashMap<>();
 
   /**
    * Wraps a PeerConnection created by the factory. Can be used by clients that want to implement
@@ -1046,50 +1050,79 @@ public class PeerConnection {
    */
   public RtpSender createSender(String kind, String stream_id) {
     RtpSender newSender = nativeCreateSender(kind, stream_id);
-    if (newSender != null) {
-      senders.add(newSender);
-    }
-    return newSender;
+    return newSender == null ? null : keepSender(newSender);
   }
 
   /**
    * Gets all RtpSenders associated with this peer connection.
-   * Note that calling getSenders will dispose of the senders previously
-   * returned.
+   * A sender is the same object on every call, and stays usable until this peer
+   * connection is disposed.
    */
   public List<RtpSender> getSenders() {
-    for (RtpSender sender : senders) {
-      sender.dispose();
+    List<RtpSender> current = new ArrayList<>();
+    for (RtpSender sender : nativeGetSenders()) {
+      current.add(keepSender(sender));
     }
-    senders = nativeGetSenders();
-    return Collections.unmodifiableList(senders);
+    return Collections.unmodifiableList(current);
   }
 
   /**
    * Gets all RtpReceivers associated with this peer connection.
-   * Note that calling getReceivers will dispose of the receivers previously
-   * returned.
+   * A receiver is the same object on every call, and stays usable until this
+   * peer connection is disposed.
    */
   public List<RtpReceiver> getReceivers() {
-    for (RtpReceiver receiver : receivers) {
-      receiver.dispose();
+    List<RtpReceiver> current = new ArrayList<>();
+    for (RtpReceiver receiver : nativeGetReceivers()) {
+      RtpReceiver known = receivers.get(receiver.getNativeRtpReceiver());
+      if (known == null) {
+        receivers.put(receiver.getNativeRtpReceiver(), receiver);
+        current.add(receiver);
+      } else {
+        receiver.dispose();
+        current.add(known);
+      }
     }
-    receivers = nativeGetReceivers();
-    return Collections.unmodifiableList(receivers);
+    return Collections.unmodifiableList(current);
   }
 
   /**
    * Gets all RtpTransceivers associated with this peer connection.
-   * Note that calling getTransceivers will dispose of the transceivers previously
-   * returned.
+   * A transceiver is the same object on every call, and stays usable until this
+   * peer connection is disposed.
    * Note: This is only available with SdpSemantics.UNIFIED_PLAN specified.
    */
   public List<RtpTransceiver> getTransceivers() {
-    for (RtpTransceiver transceiver : transceivers) {
-      transceiver.dispose();
+    List<RtpTransceiver> current = new ArrayList<>();
+    for (RtpTransceiver transceiver : nativeGetTransceivers()) {
+      RtpTransceiver known = transceivers.get(transceiver.getNativeRtpTransceiver());
+      if (known == null) {
+        transceivers.put(transceiver.getNativeRtpTransceiver(), transceiver);
+        current.add(transceiver);
+      } else {
+        known.getSender().adoptTrackOf(transceiver.getSender());
+        transceiver.dispose();
+        current.add(known);
+      }
     }
-    transceivers = nativeGetTransceivers();
-    return Collections.unmodifiableList(transceivers);
+    return Collections.unmodifiableList(current);
+  }
+
+  /**
+   * Returns the RtpSender this peer connection hands out for the native sender of
+   * {@code sender}, which the native layer has just created. That is {@code sender} itself
+   * the first time its native sender is seen. After that it is the object kept from then,
+   * updated to the track of {@code sender}, and {@code sender} is disposed.
+   */
+  private RtpSender keepSender(RtpSender sender) {
+    RtpSender known = senders.get(sender.getNativeRtpSender());
+    if (known == null) {
+      senders.put(sender.getNativeRtpSender(), sender);
+      return sender;
+    }
+    known.adoptTrackOf(sender);
+    sender.dispose();
+    return known;
   }
 
   /**
@@ -1114,8 +1147,7 @@ public class PeerConnection {
     if (newSender == null) {
       throw new IllegalStateException("C++ addTrack failed.");
     }
-    senders.add(newSender);
-    return newSender;
+    return keepSender(newSender);
   }
 
   /**
@@ -1172,7 +1204,7 @@ public class PeerConnection {
     if (newTransceiver == null) {
       throw new IllegalStateException("C++ addTransceiver failed.");
     }
-    transceivers.add(newTransceiver);
+    transceivers.put(newTransceiver.getNativeRtpTransceiver(), newTransceiver);
     return newTransceiver;
   }
 
@@ -1192,7 +1224,7 @@ public class PeerConnection {
     if (newTransceiver == null) {
       throw new IllegalStateException("C++ addTransceiver failed.");
     }
-    transceivers.add(newTransceiver);
+    transceivers.put(newTransceiver.getNativeRtpTransceiver(), newTransceiver);
     return newTransceiver;
   }
 
@@ -1300,14 +1332,14 @@ public class PeerConnection {
       stream.dispose();
     }
     localStreams.clear();
-    for (RtpSender sender : senders) {
+    for (RtpSender sender : senders.values()) {
       sender.dispose();
     }
     senders.clear();
-    for (RtpReceiver receiver : receivers) {
+    for (RtpReceiver receiver : receivers.values()) {
       receiver.dispose();
     }
-    for (RtpTransceiver transceiver : transceivers) {
+    for (RtpTransceiver transceiver : transceivers.values()) {
       transceiver.dispose();
     }
     transceivers.clear();

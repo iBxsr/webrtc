@@ -13,6 +13,7 @@ package org.webrtc;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
@@ -136,5 +137,36 @@ public class RtpSenderTest {
     // Unset optional fields must round-trip as null, not as 0.
     assertNull(parameters.fecProtection.keyFrameProtectionFactor);
     assertNull(parameters.fecProtection.maxFecFrames);
+  }
+
+  /** Test that a sender keeps working, and is the same object, after the senders are listed. */
+  @Test
+  @SmallTest
+  public void testSenderSurvivesGetSenders() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack track = factory.createAudioTrack("audio", source);
+    RtpSender added = pc.addTrack(track);
+
+    RtpSender listed = pc.getSenders().get(0);
+    pc.getSenders();
+
+    assertSame(added, listed);
+    assertNotNull(added.id());
+    assertNotNull(added.getParameters());
+    assertNotNull(added.track());
+  }
+
+  /** Test that a kept sender reports no track once its track was removed. */
+  @Test
+  @SmallTest
+  public void testKeptSenderFollowsItsNativeTrack() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack track = factory.createAudioTrack("audio", source);
+    RtpSender sender = pc.addTrack(track);
+
+    assertTrue(pc.removeTrack(sender));
+    pc.getSenders();
+
+    assertNull(sender.track());
   }
 }

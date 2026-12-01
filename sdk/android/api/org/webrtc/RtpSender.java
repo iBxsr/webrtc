@@ -68,6 +68,37 @@ public class RtpSender {
     return cachedTrack;
   }
 
+  /**
+   * Makes track() return the track the native sender has now, as {@code other} has it.
+   * {@code other} is a newer RtpSender of the same native sender, and is disposed after this
+   * call. The object track() returns is kept if it is still that track. The native track
+   * changes without setTrack() on this object when it is set through another RtpSender of the
+   * same native sender, or by PeerConnection.addTrack() or removeTrack().
+   */
+  void adoptTrackOf(RtpSender other) {
+    checkRtpSenderExists();
+    if (isSameNativeTrack(cachedTrack, other.cachedTrack)) {
+      return;
+    }
+    if (cachedTrack != null && ownsTrack) {
+      cachedTrack.dispose();
+    }
+    cachedTrack = other.cachedTrack;
+    ownsTrack = true;
+    // The track is no longer other's to dispose.
+    other.cachedTrack = null;
+  }
+
+  private static boolean isSameNativeTrack(
+      @Nullable MediaStreamTrack kept, @Nullable MediaStreamTrack current) {
+    if (kept == null || current == null) {
+      return kept == current;
+    }
+    // An application that kept ownership of the track it set may have disposed it.
+    return !kept.isDisposed()
+        && kept.getNativeMediaStreamTrack() == current.getNativeMediaStreamTrack();
+  }
+
   public void setStreams(List<String> streamIds) {
     checkRtpSenderExists();
     nativeSetStreams(nativeRtpSender, streamIds);

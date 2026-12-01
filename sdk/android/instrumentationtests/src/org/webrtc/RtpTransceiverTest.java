@@ -11,6 +11,11 @@
 package org.webrtc;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
 import androidx.test.InstrumentationRegistry;
@@ -63,5 +68,58 @@ public class RtpTransceiverTest {
     assertEquals(2, sendEncodings.size());
     assertEquals("F", sendEncodings.get(0).getRid());
     assertEquals("H", sendEncodings.get(1).getRid());
+  }
+
+  /** Test that a transceiver keeps working after the transceivers are listed again. */
+  @Test
+  @SmallTest
+  public void testTransceiverSurvivesGetTransceivers() throws Exception {
+    RtpTransceiver added = pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO);
+    RtpTransceiver listed = pc.getTransceivers().get(0);
+
+    pc.getTransceivers();
+    pc.getTransceivers();
+
+    assertEquals(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, added.getMediaType());
+    assertFalse(added.isStopped());
+    assertNotNull(added.getSender().getParameters());
+    assertNotNull(added.getReceiver().id());
+    assertFalse(listed.isStopped());
+  }
+
+  /** Test that a transceiver is the same object wherever the peer connection hands it out. */
+  @Test
+  @SmallTest
+  public void testGetTransceiversReturnsTheSameObjects() throws Exception {
+    RtpTransceiver audio = pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO);
+    RtpTransceiver video = pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO);
+
+    List<RtpTransceiver> first = pc.getTransceivers();
+    List<RtpTransceiver> second = pc.getTransceivers();
+
+    assertEquals(2, first.size());
+    assertSame(audio, first.get(0));
+    assertSame(video, first.get(1));
+    assertSame(audio, second.get(0));
+    assertSame(video, second.get(1));
+  }
+
+  /**
+   * Test that the sender of a kept transceiver reports the track its native sender has now, when
+   * that track was changed through the peer connection.
+   */
+  @Test
+  @SmallTest
+  public void testKeptTransceiverSenderFollowsItsNativeTrack() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack track = factory.createAudioTrack("audio", source);
+    RtpTransceiver transceiver = pc.addTransceiver(track);
+    assertNotNull(transceiver.getSender().track());
+
+    // The sender in this list is another object of the same native sender.
+    assertTrue(pc.removeTrack(pc.getSenders().get(0)));
+    pc.getTransceivers();
+
+    assertNull(transceiver.getSender().track());
   }
 }
