@@ -1079,6 +1079,7 @@ public class PeerConnection {
         receivers.put(receiver.getNativeRtpReceiver(), receiver);
         current.add(receiver);
       } else {
+        // A receiver keeps its track for life, so `known` has nothing to bring up to date.
         receiver.dispose();
         current.add(known);
       }
@@ -1100,6 +1101,12 @@ public class PeerConnection {
         transceivers.put(transceiver.getNativeRtpTransceiver(), transceiver);
         current.add(transceiver);
       } else {
+        // The native layer made `transceiver` as a second object for a native transceiver that
+        // `known` already wraps. `known` is the one this peer connection hands out, and it is
+        // up to date but for one value: a sender caches the Java object of its track, and the
+        // track of a native sender can be replaced. Nothing else needs copying. A transceiver's
+        // sender and receiver, and a receiver's track, never change, and everything else is
+        // read from the native object on each call.
         known.getSender().adoptTrackOf(transceiver.getSender());
         transceiver.dispose();
         current.add(known);
