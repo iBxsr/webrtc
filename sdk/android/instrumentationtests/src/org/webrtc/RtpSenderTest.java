@@ -11,6 +11,7 @@
 package org.webrtc;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -168,5 +169,63 @@ public class RtpSenderTest {
     pc.getSenders();
 
     assertNull(sender.track());
+  }
+
+  /** Test that removing the track of a sender makes every object of that sender give it up. */
+  @Test
+  @SmallTest
+  public void testRemoveTrackReleasesTheSendersTrack() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack track = factory.createAudioTrack("audio", source);
+    RtpTransceiver transceiver = pc.addTransceiver(track);
+    RtpSender sender = pc.getSenders().get(0);
+    MediaStreamTrack senderTrack = sender.track();
+    MediaStreamTrack transceiverSenderTrack = transceiver.getSender().track();
+    assertNotNull(senderTrack);
+    assertNotNull(transceiverSenderTrack);
+
+    assertTrue(pc.removeTrack(sender));
+
+    assertNull(sender.track());
+    assertNull(transceiver.getSender().track());
+    assertTrue(senderTrack.isDisposed());
+    assertTrue(transceiverSenderTrack.isDisposed());
+    assertFalse(track.isDisposed());
+  }
+
+  /** Test that removing the track of a sender does not dispose a track the application owns. */
+  @Test
+  @SmallTest
+  public void testRemoveTrackLeavesATrackTheApplicationOwns() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack first = factory.createAudioTrack("first", source);
+    AudioTrack second = factory.createAudioTrack("second", source);
+    RtpSender sender = pc.addTrack(first);
+    assertTrue(sender.setTrack(second, false));
+
+    assertTrue(pc.removeTrack(sender));
+
+    assertNull(sender.track());
+    assertFalse(second.isDisposed());
+  }
+
+  /**
+   * Test that a kept sender reports a track that was set through another RtpSender object of
+   * the same native sender.
+   */
+  @Test
+  @SmallTest
+  public void testKeptSenderFollowsATrackSetThroughAnotherObject() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack first = factory.createAudioTrack("first", source);
+    AudioTrack second = factory.createAudioTrack("second", source);
+    RtpTransceiver transceiver = pc.addTransceiver(first);
+    assertEquals("first", transceiver.getSender().track().id());
+
+    // The sender in this list is another object of the transceiver's native sender.
+    assertTrue(pc.getSenders().get(0).setTrack(second, false));
+    pc.getTransceivers();
+
+    assertEquals("second", transceiver.getSender().track().id());
   }
 }

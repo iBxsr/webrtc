@@ -1182,12 +1182,41 @@ public class PeerConnection {
    * Stops sending media from sender. The sender will still appear in getSenders. Future
    * calls to createOffer will mark the m section for the corresponding transceiver as
    * receive only or inactive, as defined in JSEP. Returns true on success.
+   *
+   * <p>On success, RtpSender.track returns null for the sender, and the track object it
+   * returned before is disposed unless the application kept ownership of that object in
+   * RtpSender.setTrack.
    */
   public boolean removeTrack(RtpSender sender) {
     if (sender == null) {
       throw new NullPointerException("No RtpSender specified for removeTrack.");
     }
-    return nativeRemoveTrack(sender.getNativeRtpSender());
+    long pointer = sender.getNativeRtpSender();
+    if (!nativeRemoveTrack(pointer)) {
+      return false;
+    }
+    // The native sender has no track any more, so every object of it gives up the one it
+    // caches. A getter would do the same the next time it lists the sender, but a sender whose
+    // transceiver is stopped next is not listed again, and would keep the native track alive
+    // until this peer connection is disposed.
+    clearTrack(sender);
+    RtpSender kept = senders.get(pointer);
+    if (kept != null) {
+      clearTrack(kept);
+    }
+    for (RtpTransceiver transceiver : transceivers.values()) {
+      if (transceiver.getSender().getNativeRtpSender() == pointer) {
+        clearTrack(transceiver.getSender());
+      }
+    }
+    return true;
+  }
+
+  private static void clearTrack(RtpSender sender) {
+    MediaStreamTrack replaced = sender.clearTrack();
+    if (replaced != null) {
+      replaced.dispose();
+    }
   }
 
   /**

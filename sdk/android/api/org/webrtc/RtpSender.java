@@ -101,6 +101,20 @@ public class RtpSender {
     return replaced;
   }
 
+  /**
+   * Makes track() return null. PeerConnection.removeTrack() calls this once the native sender
+   * has no track any more. Nothing is disposed here, for the same reason as in adoptTrackOf().
+   *
+   * @return the track object this sender held and owned until now, which the caller has to
+   *     dispose, or null if there is none.
+   */
+  @Nullable
+  synchronized MediaStreamTrack clearTrack() {
+    MediaStreamTrack replaced = ownsTrack ? cachedTrack : null;
+    cachedTrack = null;
+    return replaced;
+  }
+
   private static boolean isSameNativeTrack(
       @Nullable MediaStreamTrack kept, @Nullable MediaStreamTrack current) {
     if (kept == null || current == null) {
