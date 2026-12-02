@@ -24,6 +24,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.Before;
 import org.junit.Test;
 import org.webrtc.RtpParameters.Encoding;
@@ -121,5 +125,36 @@ public class RtpTransceiverTest {
     pc.getTransceivers();
 
     assertNull(transceiver.getSender().track());
+  }
+
+  /** Test that the getters hand out the same objects when several threads call them at once. */
+  @Test
+  @SmallTest
+  public void testGettersFromSeveralThreads() throws Exception {
+    final RtpTransceiver audio = pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO);
+    final RtpTransceiver video = pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO);
+    ExecutorService executor = Executors.newFixedThreadPool(4);
+    List<Future<Boolean>> results = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      results.add(executor.submit(() -> {
+        for (int j = 0; j < 100; j++) {
+          List<RtpTransceiver> transceivers = pc.getTransceivers();
+          if (transceivers.get(0) != audio || transceivers.get(1) != video) {
+            return false;
+          }
+          if (pc.getSenders().size() != 2 || pc.getReceivers().size() != 2) {
+            return false;
+          }
+        }
+        return true;
+      }));
+    }
+
+    for (Future<Boolean> result : results) {
+      assertTrue(result.get(30, TimeUnit.SECONDS));
+    }
+    executor.shutdown();
+    assertFalse(audio.isStopped());
+    assertFalse(video.isStopped());
   }
 }

@@ -55,38 +55,50 @@ public class RtpSender {
     if (!nativeSetTrack(nativeRtpSender, (track == null) ? 0 : track.getNativeMediaStreamTrack())) {
       return false;
     }
-    if (cachedTrack != null && ownsTrack) {
-      cachedTrack.dispose();
+    MediaStreamTrack replaced;
+    synchronized (this) {
+      replaced = ownsTrack ? cachedTrack : null;
+      cachedTrack = track;
+      ownsTrack = takeOwnership;
     }
-    cachedTrack = track;
-    ownsTrack = takeOwnership;
+    if (replaced != null) {
+      replaced.dispose();
+    }
     return true;
   }
 
   @Nullable
-  public MediaStreamTrack track() {
+  public synchronized MediaStreamTrack track() {
     return cachedTrack;
   }
 
   /**
    * Makes track() return the track the native sender has now, as {@code other} has it.
-   * {@code other} is a newer RtpSender of the same native sender, and is disposed after this
-   * call. The object track() returns is kept if it is still that track. The native track
+   * {@code other} is a newer RtpSender of the same native sender, which the caller disposes
+   * afterwards. The object track() returns is kept if it is still that track. The native track
    * changes without setTrack() on this object when it is set through another RtpSender of the
    * same native sender, or by PeerConnection.addTrack() or removeTrack().
+   *
+   * <p>PeerConnection calls this from whichever thread reads its senders or transceivers, so
+   * the cached track is only read and written under the lock of this sender. Nothing is
+   * disposed here, because disposing calls into native code, which must not happen while a
+   * lock is held.
+   *
+   * @return the track object this sender held and owned until now, which the caller has to
+   *     dispose, or null if there is none.
    */
-  void adoptTrackOf(RtpSender other) {
+  @Nullable
+  synchronized MediaStreamTrack adoptTrackOf(RtpSender other) {
     checkRtpSenderExists();
     if (isSameNativeTrack(cachedTrack, other.cachedTrack)) {
-      return;
+      return null;
     }
-    if (cachedTrack != null && ownsTrack) {
-      cachedTrack.dispose();
-    }
+    MediaStreamTrack replaced = ownsTrack ? cachedTrack : null;
     cachedTrack = other.cachedTrack;
     ownsTrack = true;
     // The track is no longer other's to dispose.
     other.cachedTrack = null;
+    return replaced;
   }
 
   private static boolean isSameNativeTrack(
@@ -152,8 +164,12 @@ public class RtpSender {
     if (dtmfSender != null) {
       dtmfSender.dispose();
     }
-    if (cachedTrack != null && ownsTrack) {
-      cachedTrack.dispose();
+    MediaStreamTrack owned;
+    synchronized (this) {
+      owned = ownsTrack ? cachedTrack : null;
+    }
+    if (owned != null) {
+      owned.dispose();
     }
     JniCommon.nativeReleaseRef(nativeRtpSender);
     nativeRtpSender = 0;

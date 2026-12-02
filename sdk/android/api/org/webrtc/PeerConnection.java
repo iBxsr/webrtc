@@ -20,6 +20,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.webrtc.CandidatePairChangeEvent;
 import org.webrtc.DataChannel;
 import org.webrtc.MediaStreamTrack;
@@ -881,13 +882,20 @@ public class PeerConnection {
 
   private final List<MediaStream> localStreams = new ArrayList<>();
   private final long nativePeerConnection;
-  // Every RtpSender, RtpReceiver and RtpTransceiver this peer connection has handed out, by the
-  // pointer of the native object it wraps. There is one Java object per native object, and it is
-  // disposed only with the peer connection, so it stays usable for as long as the peer
-  // connection does.
-  private final Map<Long, RtpSender> senders = new HashMap<>();
-  private final Map<Long, RtpReceiver> receivers = new HashMap<>();
-  private final Map<Long, RtpTransceiver> transceivers = new HashMap<>();
+  // The RtpSenders, RtpReceivers and RtpTransceivers the methods of this peer connection have
+  // returned, by the pointer of the native object each wraps. A method returns the object kept
+  // here for a native object it has returned before, and the objects are disposed only with the
+  // peer connection, so one stays usable for as long as the peer connection does.
+  //
+  // The three maps are separate. The sender of a transceiver in `transceivers` is another Java
+  // object than the one `senders` holds for the same native sender, and likewise for receivers.
+  // The objects passed to Observer callbacks are in none of them.
+  //
+  // The methods can be called from several threads, and no lock is held for that. putIfAbsent
+  // decides which of the objects that threads created for one native object is kept.
+  private final ConcurrentHashMap<Long, RtpSender> senders = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<Long, RtpReceiver> receivers = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<Long, RtpTransceiver> transceivers = new ConcurrentHashMap<>();
 
   /**
    * Wraps a PeerConnection created by the factory. Can be used by clients that want to implement
@@ -1055,8 +1063,9 @@ public class PeerConnection {
 
   /**
    * Gets all RtpSenders associated with this peer connection.
-   * A sender is the same object on every call, and stays usable until this peer
-   * connection is disposed.
+   * A sender is the same object on every call of getSenders, and is the object addTrack or
+   * createSender returned for it. It stays usable until this peer connection is disposed.
+   * It is not the object RtpTransceiver.getSender returns for the same sender.
    */
   public List<RtpSender> getSenders() {
     List<RtpSender> current = new ArrayList<>();
@@ -1068,15 +1077,16 @@ public class PeerConnection {
 
   /**
    * Gets all RtpReceivers associated with this peer connection.
-   * A receiver is the same object on every call, and stays usable until this
-   * peer connection is disposed.
+   * A receiver is the same object on every call of getReceivers, and stays usable until this
+   * peer connection is disposed. It is not the object RtpTransceiver.getReceiver returns for
+   * the same receiver, nor the one passed to Observer.onAddTrack.
    */
   public List<RtpReceiver> getReceivers() {
     List<RtpReceiver> current = new ArrayList<>();
     for (RtpReceiver receiver : nativeGetReceivers()) {
-      RtpReceiver known = receivers.get(receiver.getNativeRtpReceiver());
+      long pointer = receiver.getNativeRtpReceiver();
+      RtpReceiver known = receivers.putIfAbsent(pointer, receiver);
       if (known == null) {
-        receivers.put(receiver.getNativeRtpReceiver(), receiver);
         current.add(receiver);
       } else {
         // A receiver keeps its track for life, so `known` has nothing to bring up to date.
@@ -1089,28 +1099,15 @@ public class PeerConnection {
 
   /**
    * Gets all RtpTransceivers associated with this peer connection.
-   * A transceiver is the same object on every call, and stays usable until this
-   * peer connection is disposed.
+   * A transceiver is the same object on every call of getTransceivers, and is the object
+   * addTransceiver returned for it. It stays usable until this peer connection is disposed.
+   * It is not the object passed to Observer.onTrack.
    * Note: This is only available with SdpSemantics.UNIFIED_PLAN specified.
    */
   public List<RtpTransceiver> getTransceivers() {
     List<RtpTransceiver> current = new ArrayList<>();
     for (RtpTransceiver transceiver : nativeGetTransceivers()) {
-      RtpTransceiver known = transceivers.get(transceiver.getNativeRtpTransceiver());
-      if (known == null) {
-        transceivers.put(transceiver.getNativeRtpTransceiver(), transceiver);
-        current.add(transceiver);
-      } else {
-        // The native layer made `transceiver` as a second object for a native transceiver that
-        // `known` already wraps. `known` is the one this peer connection hands out, and it is
-        // up to date but for one value: a sender caches the Java object of its track, and the
-        // track of a native sender can be replaced. Nothing else needs copying. A transceiver's
-        // sender and receiver, and a receiver's track, never change, and everything else is
-        // read from the native object on each call.
-        known.getSender().adoptTrackOf(transceiver.getSender());
-        transceiver.dispose();
-        current.add(known);
-      }
+      current.add(keepTransceiver(transceiver));
     }
     return Collections.unmodifiableList(current);
   }
@@ -1118,17 +1115,41 @@ public class PeerConnection {
   /**
    * Returns the RtpSender this peer connection hands out for the native sender of
    * {@code sender}, which the native layer has just created. That is {@code sender} itself
-   * the first time its native sender is seen. After that it is the object kept from then,
-   * updated to the track of {@code sender}, and {@code sender} is disposed.
+   * if no object is kept for its native sender yet. Otherwise it is the kept object, brought
+   * up to date with the track of {@code sender}, and {@code sender} is disposed.
    */
   private RtpSender keepSender(RtpSender sender) {
-    RtpSender known = senders.get(sender.getNativeRtpSender());
+    long pointer = sender.getNativeRtpSender();
+    RtpSender known = senders.putIfAbsent(pointer, sender);
     if (known == null) {
-      senders.put(sender.getNativeRtpSender(), sender);
       return sender;
     }
-    known.adoptTrackOf(sender);
+    MediaStreamTrack replaced = known.adoptTrackOf(sender);
     sender.dispose();
+    if (replaced != null) {
+      replaced.dispose();
+    }
+    return known;
+  }
+
+  /** The counterpart of keepSender for transceivers. */
+  private RtpTransceiver keepTransceiver(RtpTransceiver transceiver) {
+    long pointer = transceiver.getNativeRtpTransceiver();
+    RtpTransceiver known = transceivers.putIfAbsent(pointer, transceiver);
+    if (known == null) {
+      return transceiver;
+    }
+    // The native layer made `transceiver` as a second object for a native transceiver that
+    // `known` already wraps. `known` is the one this peer connection hands out, and it is up to
+    // date but for one value: a sender caches the Java object of its track, and the track of a
+    // native sender can be replaced. Nothing else needs copying. A transceiver's sender and
+    // receiver, and a receiver's track, never change, and everything else is read from the
+    // native object on each call.
+    MediaStreamTrack replaced = known.getSender().adoptTrackOf(transceiver.getSender());
+    transceiver.dispose();
+    if (replaced != null) {
+      replaced.dispose();
+    }
     return known;
   }
 
@@ -1211,8 +1232,7 @@ public class PeerConnection {
     if (newTransceiver == null) {
       throw new IllegalStateException("C++ addTransceiver failed.");
     }
-    transceivers.put(newTransceiver.getNativeRtpTransceiver(), newTransceiver);
-    return newTransceiver;
+    return keepTransceiver(newTransceiver);
   }
 
   public RtpTransceiver addTransceiver(MediaStreamTrack.MediaType mediaType) {
@@ -1231,8 +1251,7 @@ public class PeerConnection {
     if (newTransceiver == null) {
       throw new IllegalStateException("C++ addTransceiver failed.");
     }
-    transceivers.put(newTransceiver.getNativeRtpTransceiver(), newTransceiver);
-    return newTransceiver;
+    return keepTransceiver(newTransceiver);
   }
 
   // Older, non-standard implementation of getStats.
@@ -1339,18 +1358,26 @@ public class PeerConnection {
       stream.dispose();
     }
     localStreams.clear();
-    for (RtpSender sender : senders.values()) {
-      sender.dispose();
+    // Each object is taken out of its map before it is disposed, so that no object is disposed
+    // twice.
+    for (Long pointer : senders.keySet()) {
+      RtpSender sender = senders.remove(pointer);
+      if (sender != null) {
+        sender.dispose();
+      }
     }
-    senders.clear();
-    for (RtpReceiver receiver : receivers.values()) {
-      receiver.dispose();
+    for (Long pointer : receivers.keySet()) {
+      RtpReceiver receiver = receivers.remove(pointer);
+      if (receiver != null) {
+        receiver.dispose();
+      }
     }
-    for (RtpTransceiver transceiver : transceivers.values()) {
-      transceiver.dispose();
+    for (Long pointer : transceivers.keySet()) {
+      RtpTransceiver transceiver = transceivers.remove(pointer);
+      if (transceiver != null) {
+        transceiver.dispose();
+      }
     }
-    transceivers.clear();
-    receivers.clear();
     nativeFreeOwnedPeerConnection(nativePeerConnection);
   }
 
