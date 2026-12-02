@@ -1058,7 +1058,7 @@ public class PeerConnection {
    */
   public RtpSender createSender(String kind, String stream_id) {
     RtpSender newSender = nativeCreateSender(kind, stream_id);
-    return newSender == null ? null : keepSender(newSender);
+    return newSender == null ? null : keepSender(newSender, Collections.emptyMap());
   }
 
   /**
@@ -1068,9 +1068,10 @@ public class PeerConnection {
    * It is not the object RtpTransceiver.getSender returns for the same sender.
    */
   public List<RtpSender> getSenders() {
+    Map<Long, Integer> versions = senderTrackVersions();
     List<RtpSender> current = new ArrayList<>();
     for (RtpSender sender : nativeGetSenders()) {
-      current.add(keepSender(sender));
+      current.add(keepSender(sender, versions));
     }
     return Collections.unmodifiableList(current);
   }
@@ -1105,11 +1106,28 @@ public class PeerConnection {
    * Note: This is only available with SdpSemantics.UNIFIED_PLAN specified.
    */
   public List<RtpTransceiver> getTransceivers() {
+    Map<Long, Integer> versions = new HashMap<>();
+    for (Map.Entry<Long, RtpTransceiver> kept : transceivers.entrySet()) {
+      versions.put(kept.getKey(), kept.getValue().getSender().trackVersion());
+    }
     List<RtpTransceiver> current = new ArrayList<>();
     for (RtpTransceiver transceiver : nativeGetTransceivers()) {
-      current.add(keepTransceiver(transceiver));
+      current.add(keepTransceiver(transceiver, versions));
     }
     return Collections.unmodifiableList(current);
+  }
+
+  /**
+   * Returns the track version of every kept sender, by the pointer of its native sender. It is
+   * read before the native layer is asked for senders, so that a sender whose track changes
+   * while that answer is on its way keeps the track it has.
+   */
+  private Map<Long, Integer> senderTrackVersions() {
+    Map<Long, Integer> versions = new HashMap<>();
+    for (Map.Entry<Long, RtpSender> kept : senders.entrySet()) {
+      versions.put(kept.getKey(), kept.getValue().trackVersion());
+    }
+    return versions;
   }
 
   /**
@@ -1117,14 +1135,18 @@ public class PeerConnection {
    * {@code sender}, which the native layer has just created. That is {@code sender} itself
    * if no object is kept for its native sender yet. Otherwise it is the kept object, brought
    * up to date with the track of {@code sender}, and {@code sender} is disposed.
+   *
+   * <p>{@code versions} is senderTrackVersions() from before {@code sender} was read. A kept
+   * sender that is not in it was kept after that, and is left as it is.
    */
-  private RtpSender keepSender(RtpSender sender) {
+  private RtpSender keepSender(RtpSender sender, Map<Long, Integer> versions) {
     long pointer = sender.getNativeRtpSender();
     RtpSender known = senders.putIfAbsent(pointer, sender);
     if (known == null) {
       return sender;
     }
-    MediaStreamTrack replaced = known.adoptTrackOf(sender);
+    Integer version = versions.get(pointer);
+    MediaStreamTrack replaced = version == null ? null : known.adoptTrackOf(sender, version);
     sender.dispose();
     if (replaced != null) {
       replaced.dispose();
@@ -1132,8 +1154,12 @@ public class PeerConnection {
     return known;
   }
 
-  /** The counterpart of keepSender for transceivers. */
-  private RtpTransceiver keepTransceiver(RtpTransceiver transceiver) {
+  /**
+   * The counterpart of keepSender for transceivers. {@code versions} holds the track version
+   * of the sender of each kept transceiver.
+   */
+  private RtpTransceiver keepTransceiver(
+      RtpTransceiver transceiver, Map<Long, Integer> versions) {
     long pointer = transceiver.getNativeRtpTransceiver();
     RtpTransceiver known = transceivers.putIfAbsent(pointer, transceiver);
     if (known == null) {
@@ -1145,7 +1171,9 @@ public class PeerConnection {
     // native sender can be replaced. Nothing else needs copying. A transceiver's sender and
     // receiver, and a receiver's track, never change, and everything else is read from the
     // native object on each call.
-    MediaStreamTrack replaced = known.getSender().adoptTrackOf(transceiver.getSender());
+    Integer version = versions.get(pointer);
+    MediaStreamTrack replaced =
+        version == null ? null : known.getSender().adoptTrackOf(transceiver.getSender(), version);
     transceiver.dispose();
     if (replaced != null) {
       replaced.dispose();
@@ -1171,11 +1199,12 @@ public class PeerConnection {
     if (track == null || streamIds == null) {
       throw new NullPointerException("No MediaStreamTrack specified in addTrack.");
     }
+    Map<Long, Integer> versions = senderTrackVersions();
     RtpSender newSender = nativeAddTrack(track.getNativeMediaStreamTrack(), streamIds);
     if (newSender == null) {
       throw new IllegalStateException("C++ addTrack failed.");
     }
-    return keepSender(newSender);
+    return keepSender(newSender, versions);
   }
 
   /**
@@ -1261,7 +1290,7 @@ public class PeerConnection {
     if (newTransceiver == null) {
       throw new IllegalStateException("C++ addTransceiver failed.");
     }
-    return keepTransceiver(newTransceiver);
+    return keepTransceiver(newTransceiver, Collections.emptyMap());
   }
 
   public RtpTransceiver addTransceiver(MediaStreamTrack.MediaType mediaType) {
@@ -1280,7 +1309,7 @@ public class PeerConnection {
     if (newTransceiver == null) {
       throw new IllegalStateException("C++ addTransceiver failed.");
     }
-    return keepTransceiver(newTransceiver);
+    return keepTransceiver(newTransceiver, Collections.emptyMap());
   }
 
   // Older, non-standard implementation of getStats.

@@ -228,4 +228,28 @@ public class RtpSenderTest {
 
     assertEquals("second", transceiver.getSender().track().id());
   }
+
+  /**
+   * Test that a listing of senders that was read before setTrack() does not replace the track
+   * that setTrack() set, nor dispose it.
+   */
+  @Test
+  @SmallTest
+  public void testStaleListingDoesNotReplaceANewerTrack() throws Exception {
+    AudioSource source = factory.createAudioSource(new MediaConstraints());
+    AudioTrack first = factory.createAudioTrack("first", source);
+    AudioTrack second = factory.createAudioTrack("second", source);
+    RtpTransceiver transceiver = pc.addTransceiver(first);
+    RtpSender sender = pc.getSenders().get(0);
+    // Stands in for the object of a listing that was read while the sender still had `first`.
+    RtpSender stale = transceiver.getSender();
+    int versionBefore = sender.trackVersion();
+
+    assertTrue(sender.setTrack(second, true));
+
+    assertNull(sender.adoptTrackOf(stale, versionBefore));
+    assertSame(second, sender.track());
+    assertFalse(second.isDisposed());
+    assertEquals("first", stale.track().id());
+  }
 }

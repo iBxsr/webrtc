@@ -20,6 +20,10 @@ public class RtpSender {
 
   @Nullable private MediaStreamTrack cachedTrack;
   private boolean ownsTrack = true;
+  // Counts the changes of cachedTrack. PeerConnection reads it before it asks the native layer
+  // for its senders, and adoptTrackOf() takes the track of such a listing only if the count is
+  // still the same. A listing that is older than the last change is not applied over it.
+  private int trackVersion;
   private final @Nullable DtmfSender dtmfSender;
 
   @CalledByNative
@@ -60,6 +64,7 @@ public class RtpSender {
       replaced = ownsTrack ? cachedTrack : null;
       cachedTrack = track;
       ownsTrack = takeOwnership;
+      trackVersion++;
     }
     if (replaced != null) {
       replaced.dispose();
@@ -72,12 +77,21 @@ public class RtpSender {
     return cachedTrack;
   }
 
+  /** Returns the number of changes of the track this sender caches. */
+  synchronized int trackVersion() {
+    return trackVersion;
+  }
+
   /**
    * Makes track() return the track the native sender has now, as {@code other} has it.
    * {@code other} is a newer RtpSender of the same native sender, which the caller disposes
    * afterwards. The object track() returns is kept if it is still that track. The native track
    * changes without setTrack() on this object when it is set through another RtpSender of the
    * same native sender, or by PeerConnection.addTrack() or removeTrack().
+   *
+   * <p>{@code versionBefore} is trackVersion() from before {@code other} was read from the
+   * native layer. If the cached track has changed since, {@code other} may be older than that
+   * change, and its track is not taken.
    *
    * <p>PeerConnection calls this from whichever thread reads its senders or transceivers, so
    * the cached track is only read and written under the lock of this sender. Nothing is
@@ -88,14 +102,15 @@ public class RtpSender {
    *     dispose, or null if there is none.
    */
   @Nullable
-  synchronized MediaStreamTrack adoptTrackOf(RtpSender other) {
+  synchronized MediaStreamTrack adoptTrackOf(RtpSender other, int versionBefore) {
     checkRtpSenderExists();
-    if (isSameNativeTrack(cachedTrack, other.cachedTrack)) {
+    if (trackVersion != versionBefore || isSameNativeTrack(cachedTrack, other.cachedTrack)) {
       return null;
     }
     MediaStreamTrack replaced = ownsTrack ? cachedTrack : null;
     cachedTrack = other.cachedTrack;
     ownsTrack = true;
+    trackVersion++;
     // The track is no longer other's to dispose.
     other.cachedTrack = null;
     return replaced;
@@ -112,6 +127,7 @@ public class RtpSender {
   synchronized MediaStreamTrack clearTrack() {
     MediaStreamTrack replaced = ownsTrack ? cachedTrack : null;
     cachedTrack = null;
+    trackVersion++;
     return replaced;
   }
 
