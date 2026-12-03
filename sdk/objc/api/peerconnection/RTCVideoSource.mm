@@ -10,6 +10,8 @@
 
 #import "RTCVideoSource+Private.h"
 
+#import "RTCFrameMetadataTransformer+Private.h"
+
 #include "pc/video_track_source_proxy.h"
 #include "rtc_base/checks.h"
 #include "sdk/objc/native/src/objc_video_track_source.h"
@@ -78,6 +80,20 @@ static webrtc::ObjCVideoTrackSource *getObjCVideoSource(
 - (void)adaptOutputFormatToWidth:(int)width height:(int)height fps:(int)fps {
   getObjCVideoSource(_nativeVideoSource)
       ->OnOutputFormatRequest(width, height, fps);
+}
+
+- (BOOL)addFrameMetadataTransformer:(RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *)transformer {
+  if (transformer.direction != RTC_OBJC_TYPE(RTCFrameMetadataTransformerDirectionSend)) {
+    return NO;
+  }
+  getObjCVideoSource(_nativeVideoSource)
+      ->AddFrameMetadataTransformer(transformer.nativeFrameMetadataTransformer);
+  return YES;
+}
+
+- (void)removeFrameMetadataTransformer:(RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *)transformer {
+  getObjCVideoSource(_nativeVideoSource)
+      ->RemoveFrameMetadataTransformer(transformer.nativeFrameMetadataTransformer);
 }
 
 #pragma mark - Private
