@@ -33,6 +33,7 @@
 
 - (instancetype)initWithAudioSession:(id)audioSession;
 - (int)incrementActivationCount;
+- (NSInteger)decrementActivationCount;
 - (void)handleInterruptionNotification:(NSNotification *)notification;
 - (void)handleMediaServicesWereLost:(NSNotification *)notification;
 - (void)handleMediaServicesWereReset:(NSNotification *)notification;
@@ -54,6 +55,7 @@
 @interface RecordingAVAudioSession : MockAVAudioSession
 
 @property(nonatomic, readonly) NSMutableArray<NSNumber *> *setActiveCalls;
+@property(nonatomic, readonly) NSMutableArray<NSNumber *> *setActiveOptions;
 
 - (BOOL)setActive:(BOOL)active
       withOptions:(AVAudioSessionSetActiveOptions)options
@@ -64,11 +66,13 @@
 @implementation RecordingAVAudioSession
 
 @synthesize setActiveCalls = _setActiveCalls;
+@synthesize setActiveOptions = _setActiveOptions;
 
 - (instancetype)init {
   self = [super init];
   if (self) {
     _setActiveCalls = [NSMutableArray array];
+    _setActiveOptions = [NSMutableArray array];
   }
   return self;
 }
@@ -77,16 +81,19 @@
       withOptions:(AVAudioSessionSetActiveOptions)options
             error:(NSError **)outError {
   [_setActiveCalls addObject:@(active)];
+  [_setActiveOptions addObject:@(options)];
   return YES;
 }
 
 @end
 
-// Counts the interruption ends and resets RTCAudioSession reports.
+// Counts the interruption ends and media services events RTCAudioSession
+// reports.
 @interface RTCAudioSessionEventCounter
     : NSObject <RTC_OBJC_TYPE (RTCAudioSessionDelegate)>
 
 @property(nonatomic, readonly) int interruptionEnds;
+@property(nonatomic, readonly) int mediaServicesLosses;
 @property(nonatomic, readonly) int mediaServicesResets;
 
 @end
@@ -94,11 +101,16 @@
 @implementation RTCAudioSessionEventCounter
 
 @synthesize interruptionEnds = _interruptionEnds;
+@synthesize mediaServicesLosses = _mediaServicesLosses;
 @synthesize mediaServicesResets = _mediaServicesResets;
 
 - (void)audioSessionDidEndInterruption:(RTC_OBJC_TYPE(RTCAudioSession) *)session
                    shouldResumeSession:(BOOL)shouldResumeSession {
   _interruptionEnds++;
+}
+
+- (void)audioSessionMediaServerTerminated:(RTC_OBJC_TYPE(RTCAudioSession) *)session {
+  _mediaServicesLosses++;
 }
 
 - (void)audioSessionMediaServerReset:(RTC_OBJC_TYPE(RTCAudioSession) *)session {
@@ -435,6 +447,7 @@ static NSNotification *InterruptionNotification(AVAudioSessionInterruptionType t
   [session handleMediaServicesWereReset:note];
 
   EXPECT_EQ(0u, avSession.setActiveCalls.count);
+  EXPECT_EQ(1, counter.mediaServicesLosses);
   EXPECT_EQ(1, counter.mediaServicesResets);
 }
 
@@ -451,6 +464,24 @@ static NSNotification *InterruptionNotification(AVAudioSessionInterruptionType t
 
   EXPECT_EQ(0u, avSession.setActiveCalls.count);
   EXPECT_EQ(1, counter.interruptionEnds);
+  EXPECT_FALSE(session.isInterrupted);
+}
+
+// An unbalanced deactivation takes the count below 0. That still means no
+// activation through RTCAudioSession, so the session is left alone.
+- (void)testInterruptionEndAtNegativeActivationCountDoesNotDeactivate {
+  RecordingAVAudioSession *avSession = [[RecordingAVAudioSession alloc] init];
+  RTC_OBJC_TYPE(RTCAudioSession) *session =
+      [[RTC_OBJC_TYPE(RTCAudioSession) alloc] initWithAudioSession:avSession];
+  [session decrementActivationCount];
+  EXPECT_EQ(-1, session.activationCount);
+
+  [session handleInterruptionNotification:InterruptionNotification(
+                                              AVAudioSessionInterruptionTypeBegan)];
+  [session handleInterruptionNotification:InterruptionNotification(
+                                              AVAudioSessionInterruptionTypeEnded)];
+
+  EXPECT_EQ(0u, avSession.setActiveCalls.count);
 }
 
 // With an activation through RTCAudioSession, the session is activated again
@@ -468,6 +499,7 @@ static NSNotification *InterruptionNotification(AVAudioSessionInterruptionType t
 
   ASSERT_EQ(1u, avSession.setActiveCalls.count);
   EXPECT_TRUE(avSession.setActiveCalls[0].boolValue);
+  EXPECT_EQ(0u, avSession.setActiveOptions[0].unsignedIntegerValue);
   EXPECT_TRUE(session.isActive);
 }
 
