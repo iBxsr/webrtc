@@ -377,8 +377,8 @@ class AudioDeviceObserver {
   // RTCAudioSession sends one each time the app becomes active, each time the
   // app reports a CallKit activation to it, and when the session is activated
   // through it while interrupted. So an end can arrive without a matching
-  // begin. By then RTCAudioSession has already activated or deactivated the
-  // session according to its activation count.
+  // begin. By then RTCAudioSession has activated the session again if its
+  // activation count is above 0, and otherwise left it alone.
   // `should_resume` is the system's AVAudioSessionInterruptionOptionShouldResume
   // hint. True means the app may resume audio now, for example after a phone
   // call ends. False means the system leaves resuming to the user, for example
@@ -398,7 +398,7 @@ class AudioDeviceObserver {
   //   the engine and its nodes.
   // - The audio session lost its category, mode and options. RTCAudioSession
   //   has already activated the session if its activation count is above 0,
-  //   and deactivated it otherwise, but has not restored the configuration.
+  //   and otherwise left it alone. It has not restored the configuration.
   // - The ADM does not react to the reset. Its state still says the engine is
   //   running as before, so audio stays dead until something rebuilds the
   //   engine.
