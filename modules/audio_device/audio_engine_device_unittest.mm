@@ -31,8 +31,8 @@
 
 // Drives AudioEngineDevice through the transitions that the observer hooks and
 // the fault injector can make fail, and checks the hook order, the committed
-// state and that no hook receives a nil engine. Output only, so no microphone
-// permission is needed. Skips on a host without an output device.
+// state and that no hook receives a nil engine. Tests that request device input
+// reject setup before accessing the microphone. Skips without an output device.
 
 namespace webrtc {
 namespace {
@@ -382,9 +382,62 @@ INSTANTIATE_TEST_SUITE_P(
         RecreateFailure{"DidCreate", "DidCreate", {"DidStop(1,0)", "WillRelease", "DidCreate!"}}),
     [](const ::testing::TestParamInfo<RecreateFailure>& info) { return info.param.name; });
 
-// A rebuild starts from nothing, so nothing is stopped or released before a
-// failure in it. It rolls back and commits nothing, and the rebuild stays
-// pending.
+TEST_F(AudioEngineDeviceTest, TerminateDoesNotRebuildPendingRecording) {
+  StartPlayoutOrSkip();
+  if (IsSkipped()) return;
+  observer_.FailOnce("WillEnable");
+  ASSERT_EQ(adm_->InitAndStartRecording(), kHookError);
+  ASSERT_TRUE(State().input_running);
+  observer_.TakeCalls();
+
+  // Reject any unintended rebuild before it can touch the microphone.
+  observer_.FailOnce("DidCreate");
+  observer_.FailOnce("WillEnable");
+  EXPECT_EQ(adm_->Terminate(), 0);
+  EXPECT_THAT(observer_.TakeCalls(), IsEmpty());
+  EXPECT_FALSE(State().IsAnyEnabled());
+  EXPECT_FALSE(adm_->Initialized());
+}
+
+TEST_F(AudioEngineDeviceTest, TerminateClearsPendingPreparedInput) {
+  StartPlayoutOrSkip();
+  if (IsSkipped()) return;
+  observer_.FailOnce("WillEnable");
+  ASSERT_EQ(adm_->SetInitRecordingPersistentMode(true), kHookError);
+  ASSERT_TRUE(State().input_enabled_persistent_mode);
+  observer_.TakeCalls();
+
+  observer_.FailOnce("DidCreate");
+  observer_.FailOnce("WillEnable");
+  EXPECT_EQ(adm_->Terminate(), 0);
+  EXPECT_THAT(observer_.TakeCalls(), IsEmpty());
+  EXPECT_FALSE(State().input_enabled_persistent_mode);
+  EXPECT_FALSE(State().IsAnyEnabled());
+}
+
+TEST_F(AudioEngineDeviceTest, FailedPlayoutRebuildHonorsStopRecording) {
+  StartPlayoutOrSkip();
+  if (IsSkipped()) return;
+  observer_.FailOnce("WillEnable");
+  ASSERT_EQ(adm_->InitAndStartRecording(), kHookError);
+  ASSERT_TRUE(State().input_running);
+  observer_.TakeCalls();
+
+  // The remaining playout fails to rebuild. Retrying must not reopen input.
+  observer_.FailOnce("WillStart");
+  EXPECT_EQ(adm_->StopRecording(), kHookError);
+  ASSERT_FALSE(State().input_enabled);
+  EXPECT_FALSE(State().input_running);
+  EXPECT_TRUE(State().output_running);
+  observer_.TakeCalls();
+  EXPECT_EQ(adm_->StartPlayout(), 0);
+  EXPECT_THAT(observer_.TakeCalls(),
+              ElementsAre("DidCreate", "WillEnable(1,0)", "WillConnectOutput", "WillStart(1,0)"));
+  EXPECT_TRUE(adm_->Playing());
+  EXPECT_FALSE(adm_->Recording());
+}
+
+// A failed retry of an identical request leaves the rebuild pending.
 TEST_F(AudioEngineDeviceTest, FailedRebuildKeepsTheRebuildPending) {
   StartPlayoutOrSkip();
   if (IsSkipped()) return;
@@ -419,12 +472,83 @@ TEST_F(AudioEngineDeviceTest, InterruptionWhileRebuildPending) {
   EXPECT_TRUE(adm_->IsInterrupted());
   EXPECT_FALSE(adm_->IsEngineRunning());
 
+  adm_->OnInterruptionBegin(0);
+  ProcessPendingTasks();
+  EXPECT_THAT(observer_.TakeCalls(), IsEmpty());
+  EXPECT_FALSE(adm_->IsEngineRunning());
+
   adm_->OnInterruptionEnd(true);
   ProcessPendingTasks();
   EXPECT_THAT(observer_.TakeCalls(),
               ElementsAre("DidCreate", "WillEnable(1,0)", "WillConnectOutput", "WillStart(1,0)"));
   EXPECT_FALSE(adm_->IsInterrupted());
   EXPECT_TRUE(adm_->IsEngineRunning());
+
+  adm_->OnInterruptionEnd(true);
+  ProcessPendingTasks();
+  EXPECT_THAT(observer_.TakeCalls(), IsEmpty());
+}
+
+TEST_F(AudioEngineDeviceTest, InterruptedRebuildWaitsForEndAndUsesLatestRequest) {
+  StartPlayoutOrSkip();
+  if (IsSkipped()) return;
+  FailEngineStartOnce();
+  ASSERT_EQ(RecreateForDefaultDeviceChange(), kAudioEnginePlayoutStartError);
+  observer_.TakeCalls();
+
+  adm_->OnInterruptionBegin(0);
+  ProcessPendingTasks();
+  auto invalid = State();
+  invalid.input_running = true;
+  EXPECT_NE(adm_->SetEngineState(invalid), 0);
+  EXPECT_FALSE(State().input_running);
+  EXPECT_EQ(adm_->SetAdvancedDucking(true), 0);
+  EXPECT_TRUE(State().advanced_ducking);
+  EXPECT_EQ(adm_->SetEngineAvailability(false, false), 0);
+  EXPECT_EQ(adm_->SetEngineAvailability(true, true), 0);
+  EXPECT_THAT(observer_.TakeCalls(), IsEmpty());
+  EXPECT_FALSE(adm_->IsEngineRunning());
+  EXPECT_FALSE(adm_->Playing());
+
+  EXPECT_EQ(adm_->StopPlayout(), 0);
+  adm_->OnInterruptionEnd(true);
+  ProcessPendingTasks();
+  EXPECT_THAT(observer_.TakeCalls(), IsEmpty());
+  EXPECT_FALSE(State().output_enabled);
+  EXPECT_FALSE(adm_->IsInterrupted());
+}
+
+TEST_F(AudioEngineDeviceTest, FullDisableDuringDeviceChangeReleasesOnce) {
+  StartPlayoutOrSkip();
+  if (IsSkipped()) return;
+  auto stopped = State();
+  stopped.output_running = false;
+  stopped.output_enabled = false;
+  stopped.default_output_device_update_count++;
+  ASSERT_EQ(adm_->SetEngineState(stopped), 0);
+  EXPECT_THAT(observer_.TakeCalls(),
+              ElementsAre("DidStop(0,0)", "DidDisable(0,0)", "WillRelease"));
+  EXPECT_FALSE(adm_->Playing());
+  EXPECT_FALSE(adm_->IsEngineRunning());
+}
+
+TEST_F(AudioEngineDeviceTest, FailedRebuildAtEndDoesNotRestoreTheInterruption) {
+  StartPlayoutOrSkip();
+  if (IsSkipped()) return;
+  FailEngineStartOnce();
+  ASSERT_EQ(RecreateForDefaultDeviceChange(), kAudioEnginePlayoutStartError);
+  adm_->OnInterruptionBegin(0);
+  ProcessPendingTasks();
+
+  observer_.FailOnce("WillStart");
+  adm_->OnInterruptionEnd(true);
+  ProcessPendingTasks();
+  EXPECT_FALSE(adm_->IsInterrupted());
+  EXPECT_FALSE(adm_->IsEngineRunning());
+  EXPECT_FALSE(adm_->Playing());
+  EXPECT_EQ(adm_->StartPlayout(), 0);
+  EXPECT_TRUE(adm_->IsEngineRunning());
+  EXPECT_FALSE(adm_->IsInterrupted());
 }
 
 }  // namespace

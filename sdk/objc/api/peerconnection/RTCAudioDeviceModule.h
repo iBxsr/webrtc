@@ -146,12 +146,16 @@ RTC_OBJC_EXPORT @protocol RTC_OBJC_TYPE
 // is only logged, and the operation completes.
 //
 // An operation can fail after it stopped or released the engine, for example
-// when the start after an engine recreate fails. The module then tears the
-// engine down with the teardown events, sends `didDisableEngine` with nothing
-// enabled if the delegate still holds an enable, keeps the requested state and
-// returns the error. Nothing runs until the next operation, which rebuilds the
-// engine with the setup events, even when it requests the same state again.
-// `isPlaying` and `isRecording` report NO until then.
+// when the start after an engine recreate fails. The module then tears down
+// the engine, keeps the requested state and returns the error. It reports a
+// full disable if the delegate still holds an enable and there is an accepted
+// engine to pass. If `didCreateEngine` rejects a replacement after the old
+// engine was released, there is no such engine.
+//
+// While a rebuild is pending, `isPlaying` and `isRecording` report NO. An
+// interruption defers setup until its end. Otherwise even an identical request
+// retries setup. A failed retry keeps stops, mute requests and withdrawals of
+// availability. Termination drops all demand without rebuilding.
 - (NSInteger)audioDeviceModule:(RTC_OBJC_TYPE(RTCAudioDeviceModule) *)audioDeviceModule
                didCreateEngine:(AVAudioEngine *)engine
     NS_SWIFT_NAME(audioDeviceModule(_:didCreateEngine:));

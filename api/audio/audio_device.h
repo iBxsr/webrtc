@@ -308,14 +308,16 @@ class AudioDeviceObserver {
   //
   // An operation can fail after it stopped or released the engine, for
   // example when the start after an engine recreate fails. The previous state
-  // cannot be restored then, so the ADM tears the engine down instead: it
-  // stops and releases the engine with the teardown hooks, and calls
-  // OnEngineDidDisable with nothing enabled if the observer still holds an
-  // enable. It keeps the requested state and returns the error. So an error
-  // can be returned while the requested state is kept. Nothing runs until the
-  // next operation, which rebuilds the engine from scratch with the setup
-  // hooks, even when it requests the same state again. No hook ever receives
-  // a nil engine.
+  // cannot be restored then, so the ADM tears down the engine, keeps the
+  // requested state and returns the error. It reports a full disable if the
+  // observer still holds an enable and there is an accepted engine to pass.
+  // If OnEngineDidCreate rejects a replacement after the old engine was
+  // released, there is no such engine. No hook receives a nil engine.
+  //
+  // While a rebuild is pending, an interruption defers setup until its end.
+  // Otherwise even an identical request retries setup. A failed retry keeps
+  // stops, mute requests and withdrawals of availability. Termination drops
+  // all demand, including prepared input, without rebuilding.
   virtual int32_t OnEngineDidCreate(AVAudioEngine* engine) { return 0; }
 
   // `voice_processing_enabled` reports the resolved Apple Voice Processing I/O

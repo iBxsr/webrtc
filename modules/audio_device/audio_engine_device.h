@@ -280,8 +280,8 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   // Commit rules:
   // - A transition that succeeds commits the requested state.
   // - A transition that fails before any step stopped or released something
-  //   rolls back and commits nothing. The caller gets the error and the
-  //   module is as it was.
+  //   rolls back and commits nothing, except for cancellations and interruption
+  //   state during a pending rebuild (see AfterFailedRebuild).
   // - A transition that fails after such a step cannot roll back to the
   //   previous state, because a stopped or released engine is not restored.
   //   The module then tears the engine down to a baseline, commits the
@@ -290,9 +290,9 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   //
   // While `needs_rebuild_` is set nothing runs, Playing(), Recording(),
   // PlayoutIsInitialized() and RecordingIsInitialized() return false, and
-  // GetEngineState() still returns the requested state. The next transition,
-  // even one that requests the committed state again, rebuilds the engine
-  // from RebuildBaseline().
+  // GetEngineState() still returns the requested state. During an interruption
+  // requests only update that state. Otherwise the next transition, even one
+  // that requests the committed state again, rebuilds from RebuildBaseline().
   EngineState engine_state_ RTC_GUARDED_BY(thread_);
   bool needs_rebuild_ RTC_GUARDED_BY(thread_) = false;
 
@@ -307,9 +307,9 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   // no configuration observer, engine stopped and released, buffers stopped,
   // nodes and converter dropped. Teardown hooks are sent only with a non-nil
   // engine. `observer_enabled` says whether the observer still holds an
-  // enable, as far as the hooks it got tell. If so it gets OnEngineDidDisable
-  // with nothing enabled. After a failed recreate the rollback of the new
-  // engine already sent it, on that engine before its release.
+  // enable. If an accepted engine remains, it gets OnEngineDidDisable
+  // with nothing enabled. During a recreate, rollback sends the disable
+  // before releasing the replacement if the observer accepted its creation.
   void TearDownAfterFailedTransition(bool observer_enabled);
 
   // Recreates `fine_audio_buffer_` if null: the enable steps that create it and

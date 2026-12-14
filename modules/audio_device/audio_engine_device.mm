@@ -461,8 +461,12 @@ int32_t AudioEngineDevice::Terminate() {
   }
 #endif
 
-  StopPlayout();
-  StopRecording();
+  // Drop both directions and prepared input in one transition. Stopping
+  // playout first could rebuild a pending recording just to stop it again.
+  const int32_t result = ModifyEngineState(audio_engine::RebuildBaseline);
+  if (result != 0) {
+    return result;
+  }
 
   initialized_ = false;
   return 0;
@@ -1790,27 +1794,6 @@ int32_t AudioEngineDevice::ModifyEngineState(
     return 0;
   }
 
-  // The engine was torn down after a failed transition, so there is nothing to
-  // stop at an interruption begin. Record the interruption without starting
-  // the engine, and leave the rebuild to its end or to the next request.
-  if (needs_rebuild_ && !old_state.is_interrupted && new_state.is_interrupted) {
-    EngineState interrupted_state = old_state;
-    interrupted_state.is_interrupted = true;
-    if (interrupted_state == new_state) {
-      LOGI() << "ModifyEngineState: Interruption began while a rebuild is pending";
-      engine_state_ = new_state;
-      return 0;
-    }
-  }
-
-  // After a failed transition the engine was torn down, so plan from a state
-  // with nothing enabled. See RebuildBaseline.
-  if (needs_rebuild_) {
-    LOGI() << "ModifyEngineState: Rebuilding the engine after a failed transition";
-  }
-  EngineStateUpdate state = {
-      needs_rebuild_ ? audio_engine::RebuildBaseline(old_state) : old_state, new_state};
-
   // Check input should be enabled if running.
   if (new_state.input_running && !new_state.input_enabled) {
     LOGE() << "ModifyEngineState: Input must be enabled if running";
@@ -1822,6 +1805,19 @@ int32_t AudioEngineDevice::ModifyEngineState(
     LOGE() << "ModifyEngineState: Output must be enabled if running";
     return -1;
   }
+
+  // A torn-down engine has nothing to stop. Keep the latest demand until
+  // the interruption ends, including across duplicate begins and changes
+  // to availability. A full stop cancels the pending rebuild.
+  if (needs_rebuild_ && new_state.is_interrupted) {
+    engine_state_ = new_state;
+    needs_rebuild_ = new_state.input_enabled || new_state.output_enabled ||
+                     new_state.input_enabled_persistent_mode;
+    return 0;
+  }
+
+  EngineStateUpdate state = {
+      needs_rebuild_ ? audio_engine::RebuildBaseline(old_state) : old_state, new_state};
 
   int32_t shutdown_result = 0;
   int32_t startup_result = 0;
@@ -1914,6 +1910,11 @@ int32_t AudioEngineDevice::ModifyEngineState(
            << return_result;
     engine_state_ = new_state;
     needs_rebuild_ = true;
+  } else if (needs_rebuild_) {
+    // The retry started from an empty graph. Rolling its setup back must
+    // not undo a stop, a mute, a withdrawal of availability or the end of
+    // an interruption. Do not pick up new demand from a failed retry.
+    engine_state_ = audio_engine::AfterFailedRebuild(old_state, new_state);
   }
 
   return return_result;

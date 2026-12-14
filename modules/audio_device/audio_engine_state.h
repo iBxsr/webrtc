@@ -253,9 +253,13 @@ TransitionPlan PlanDeviceTransition(const EngineStateUpdate& update);
 // stopped or released something, AudioEngineDevice tears the engine down and
 // commits the requested state with a rebuild pending. The next transition
 // then starts from `committed` with nothing enabled or running, so it creates,
-// enables and starts the engine like a fresh enable, and the observer gets a
-// will-enable again for the disable the teardown reported.
+// enables and starts the engine like a fresh enable. Termination uses the
+// same state to drop every request in a single transition.
 EngineState RebuildBaseline(const EngineState& committed);
+
+// After a failed retry, keep cancellations and the latest interruption
+// state without accepting new capture or playout requests.
+EngineState AfterFailedRebuild(EngineState pending, const EngineState& requested);
 
 }  // namespace audio_engine
 }  // namespace webrtc

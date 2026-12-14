@@ -466,6 +466,15 @@ TEST(AudioEngineStateTest, AvailabilityBackOn) {
       "start_playout_buffer", "start_record_buffer", "start"));
 }
 
+TEST(AudioEngineStateTest, FullDisableTakesPriorityOverRecreate) {
+  EngineState next = Idle();
+  next.voice_processing_enabled = false;
+  next.output_device_id = 7;
+  EXPECT_THAT(Plan(Playing(), next),
+              ElementsAre("stop", "stop_playout_buffer", "stop_record_buffer", "disable_output",
+                          "did_disable", "final_release"));
+}
+
 // Interruption begin and end in each running state.
 TEST(AudioEngineStateTest, InterruptionBeginStopsARunningEngine) {
   for (const EngineState& running : {Playing(), Recording(), PlayingAndRecording()}) {
@@ -620,8 +629,7 @@ TEST(AudioEngineStateTest, RebuildBaselineHasNothingEnabledAndKeepsConfiguration
 }
 
 TEST(AudioEngineStateTest, RebuildIsAFreshEnable) {
-  // Same steps as from idle: a new engine, will-enable, then start. Nothing to
-  // stop or release, so a failure in a rebuild commits nothing.
+  // Same steps as from idle: a new engine, will-enable, then start.
   EXPECT_EQ(Plan(RebuildBaseline(Playing()), Playing()), Plan(Idle(), Playing()));
   EXPECT_EQ(Plan(RebuildBaseline(PlayingAndRecording()), PlayingAndRecording()),
             Plan(Idle(), Recording()));
@@ -633,6 +641,33 @@ TEST(AudioEngineStateTest, RebuildIsAFreshEnable) {
   EXPECT_TRUE(plan.create_engine);
   EXPECT_TRUE(plan.will_enable);
   EXPECT_TRUE(plan.start_engine);
+}
+
+TEST(AudioEngineStateTest, FailedRebuildKeepsCancellations) {
+  EngineState pending = Interrupted(PlayingAndRecording());
+  pending.input_enabled_persistent_mode = true;
+  EngineState requested = Playing();
+  requested.input_available = false;
+  EXPECT_EQ(AfterFailedRebuild(pending, requested), requested);
+
+  requested = Recording();
+  requested.output_available = false;
+  requested.input_muted = true;
+  EXPECT_EQ(AfterFailedRebuild(pending, requested), requested);
+}
+
+TEST(AudioEngineStateTest, FailedRebuildCannotAddDemandOrUnmute) {
+  EngineState pending = Playing();
+  pending.input_available = false;
+  EngineState requested = PlayingAndRecording();
+  requested.input_enabled_persistent_mode = true;
+  requested.output_device_id = 7;
+  EXPECT_EQ(AfterFailedRebuild(pending, requested), pending);
+
+  pending = Recording();
+  pending.input_muted = true;
+  pending.output_available = false;
+  EXPECT_EQ(AfterFailedRebuild(pending, requested), pending);
 }
 
 TEST(AudioEngineStateTest, StopWhileRebuildPendingTouchesNoEngine) {

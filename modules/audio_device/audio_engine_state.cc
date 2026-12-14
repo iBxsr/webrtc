@@ -111,7 +111,10 @@ TransitionPlan PlanDeviceTransition(const EngineStateUpdate& update) {
 
   TransitionPlan plan;
   plan.restart_engine = update.IsEngineRestartRequired();
-  plan.recreate_engine = update.IsEngineRecreateRequired();
+  // On a full disable the final release owns the engine. Releasing it
+  // early for a simultaneous device or VP change would leave no engine
+  // for did-disable and the final release.
+  plan.recreate_engine = next.IsAnyEnabled() && update.IsEngineRecreateRequired();
 
   plan.voice_processing_was_configured =
       !plan.recreate_engine && prev.IsInputEnabled() && prev.voice_processing_enabled;
@@ -186,6 +189,19 @@ EngineState RebuildBaseline(const EngineState& committed) {
   baseline.output_running = false;
   baseline.input_enabled_persistent_mode = false;
   return baseline;
+}
+
+EngineState AfterFailedRebuild(EngineState pending, const EngineState& requested) {
+  pending.input_enabled &= requested.input_enabled;
+  pending.input_running &= requested.input_running;
+  pending.output_enabled &= requested.output_enabled;
+  pending.output_running &= requested.output_running;
+  pending.input_enabled_persistent_mode &= requested.input_enabled_persistent_mode;
+  pending.input_available &= requested.input_available;
+  pending.output_available &= requested.output_available;
+  pending.input_muted |= requested.input_muted;
+  pending.is_interrupted = requested.is_interrupted;
+  return pending;
 }
 
 }  // namespace audio_engine
