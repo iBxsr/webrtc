@@ -20,7 +20,6 @@
 #import "api/peerconnection/RTCAudioDeviceModule+Private.h"
 #include "api/audio/create_audio_engine_device_module.h"
 #include "rtc_base/thread.h"
-#include "test/run_loop.h"
 #endif
 
 #include "api/environment/environment_factory.h"
@@ -142,16 +141,27 @@ static const NSUInteger kNumIgnoreFirstCallbacks = 50;
 @implementation RTCAudioEngineStateTests
 
 - (void)testEngineStateWritePreservesAvailabilityAndConfiguration {
+  // main.mm already wraps this thread. A nested RunLoop would clear the
+  // host's registration when the test exits.
+  webrtc::Thread *host = webrtc::Thread::Current();
+  XCTAssertTrue(host != nullptr);
+  if (!host) return;
+  @autoreleasepool {
+    [self checkEngineStateWriteOnThread:host];
+  }
+  XCTAssertTrue(webrtc::Thread::Current() == host);
+}
+
+- (void)checkEngineStateWriteOnThread:(webrtc::Thread *)worker {
   // Create and destroy the engine ADM on its worker. Neither direction is
   // available, so this exercises the bridge without starting hardware.
-  webrtc::test::RunLoop runLoop;
   auto native = webrtc::CreateAudioEngineDeviceModule(
       webrtc::CreateEnvironment(), /*bypass_voice_processing=*/false);
   XCTAssertEqual(native->Init(), 0);
   RTC_OBJC_TYPE(RTCAudioDeviceModule) *adm =
       [[RTC_OBJC_TYPE(RTCAudioDeviceModule) alloc]
           initWithNativeModule:native
-                  workerThread:webrtc::Thread::Current()
+                  workerThread:worker
          audioDeviceModuleType:RTC_OBJC_TYPE(RTCAudioDeviceModuleTypeAudioEngine)];
   RTC_OBJC_TYPE(RTCAudioEngineAvailability) unavailable = {NO, NO};
   XCTAssertEqual([adm setEngineAvailability:unavailable], 0);
