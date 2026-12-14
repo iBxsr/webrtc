@@ -906,7 +906,7 @@ enum class ActivationState { kInactive, kActive, kUnconfirmed };
       if (generation == self->_activationGeneration) {
         self->_activationState = ActivationState::kInactive;
       }
-    } else if (success && self->_activationState == ActivationState::kActive) {
+    } else if (success && self->_activationState != ActivationState::kInactive) {
       // A new owner arrived during deactivation. Invalidate before retrying
       // so a failed restore cannot overwrite another successful activation.
       self->_activationState = ActivationState::kInactive;
