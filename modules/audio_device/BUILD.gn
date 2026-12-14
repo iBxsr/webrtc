@@ -513,6 +513,7 @@ if (rtc_include_tests && !build_with_chromium) {
       # host without one.
       sources += [ "audio_engine_device_unittest.mm" ]
       deps += [
+        "../../api:make_ref_counted",
         "../../api/environment:environment_factory",
         "../../test:run_loop",
       ]
