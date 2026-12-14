@@ -16,6 +16,13 @@
 #import "sdk/objc/native/api/audio_device_module.h"
 #endif
 
+#if defined(WEBRTC_INCLUDE_INTERNAL_AUDIO_DEVICE)
+#import "api/peerconnection/RTCAudioDeviceModule+Private.h"
+#include "api/audio/create_audio_engine_device_module.h"
+#include "rtc_base/thread.h"
+#include "test/run_loop.h"
+#endif
+
 #include "api/environment/environment_factory.h"
 #include "api/scoped_refptr.h"
 
@@ -127,6 +134,45 @@ static const NSUInteger kFullDuplexTimeInSec = 10;
 // initial callbacks (avoids initial FIFO access).
 // Only used in the RunPlayoutAndRecordingInFullDuplex test.
 static const NSUInteger kNumIgnoreFirstCallbacks = 50;
+
+#if defined(WEBRTC_INCLUDE_INTERNAL_AUDIO_DEVICE)
+@interface RTCAudioEngineStateTests : XCTestCase
+@end
+
+@implementation RTCAudioEngineStateTests
+
+- (void)testEngineStateWritePreservesAvailabilityAndConfiguration {
+  // Create and destroy the engine ADM on its worker. Neither direction is
+  // available, so this exercises the bridge without starting hardware.
+  webrtc::test::RunLoop runLoop;
+  auto native = webrtc::CreateAudioEngineDeviceModule(
+      webrtc::CreateEnvironment(), /*bypass_voice_processing=*/false);
+  XCTAssertEqual(native->Init(), 0);
+  RTC_OBJC_TYPE(RTCAudioDeviceModule) *adm =
+      [[RTC_OBJC_TYPE(RTCAudioDeviceModule) alloc]
+          initWithNativeModule:native
+                  workerThread:webrtc::Thread::Current()
+         audioDeviceModuleType:RTC_OBJC_TYPE(RTCAudioDeviceModuleTypeAudioEngine)];
+  RTC_OBJC_TYPE(RTCAudioEngineAvailability) unavailable = {NO, NO};
+  XCTAssertEqual([adm setEngineAvailability:unavailable], 0);
+  XCTAssertEqual([adm setManualRenderingMode:YES], 0);
+  XCTAssertEqual([adm setRecordingAlwaysPreparedMode:YES], 0);
+
+  RTC_OBJC_TYPE(RTCAudioEngineState) state = adm.engineState;
+  state.inputMuted = !state.inputMuted;
+  adm.engineState = state;
+
+  XCTAssertEqual(adm.engineState.inputMuted, state.inputMuted);
+  XCTAssertFalse(adm.engineAvailability.isInputAvailable);
+  XCTAssertFalse(adm.engineAvailability.isOutputAvailable);
+  XCTAssertTrue(adm.manualRenderingMode);
+  XCTAssertTrue(adm.recordingAlwaysPreparedMode);
+  XCTAssertFalse(adm.isEngineRunning);
+  XCTAssertEqual(native->Terminate(), 0);
+}
+
+@end
+#endif
 
 @interface RTCAudioDeviceModuleTests : XCTestCase {
   bool _testEnabled;

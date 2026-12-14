@@ -358,7 +358,8 @@ RTC_OBJC_EXPORT
 @property(nonatomic, readonly) BOOL isMicrophoneMuted;
 - (NSInteger)setMicrophoneMuted:(BOOL)muted;
 
-// Directly get & set engine state.
+// Requested playout, recording and mute state, including during a pending
+// rebuild. Writing these fields preserves availability and other settings.
 @property(nonatomic, assign) RTC_OBJC_TYPE(RTCAudioEngineState) engineState;
 
 @property(nonatomic, readonly, getter=isRecordingAlwaysPreparedMode)
