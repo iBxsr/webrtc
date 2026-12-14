@@ -603,12 +603,19 @@ ABSL_CONST_INIT thread_local bool mutex_locked = false;
 
 - (void)handleMediaServicesWereLost:(NSNotification *)notification {
   RTCLog(@"Media services were lost.");
+  // A stale YES would make the next setActive:YES skip the system call.
+  // Invalidate the cache before reactivation so an external activation
+  // reported during the attempt survives a failure.
+  self.isActive = NO;
   [self updateAudioSessionAfterEvent];
   [self notifyMediaServicesWereLost];
 }
 
 - (void)handleMediaServicesWereReset:(NSNotification *)notification {
   RTCLog(@"Media services were reset.");
+  // Reset can arrive without a loss notification or after another
+  // activation since the loss.
+  self.isActive = NO;
   [self updateAudioSessionAfterEvent];
   [self notifyMediaServicesWereReset];
 }
