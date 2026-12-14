@@ -1806,18 +1806,10 @@ int32_t AudioEngineDevice::ModifyEngineState(
     return -1;
   }
 
-  // A torn-down engine has nothing to stop. Keep the latest demand until
-  // the interruption ends, including across duplicate begins and changes
-  // to availability. A full stop cancels the pending rebuild.
-  if (needs_rebuild_ && new_state.is_interrupted) {
-    engine_state_ = new_state;
-    needs_rebuild_ = new_state.input_enabled || new_state.output_enabled ||
-                     new_state.input_enabled_persistent_mode;
-    return 0;
-  }
-
-  EngineStateUpdate state = {
-      needs_rebuild_ ? audio_engine::RebuildBaseline(old_state) : old_state, new_state};
+  const bool defer_rebuild = needs_rebuild_ && new_state.is_interrupted;
+  const EngineStateUpdate state = {
+      needs_rebuild_ && !defer_rebuild ? audio_engine::RebuildBaseline(old_state) : old_state,
+      new_state};
 
   bool needs_rebuild = false;
   auto apply = [this, &needs_rebuild](const EngineStateUpdate& update) {
@@ -1828,7 +1820,17 @@ int32_t AudioEngineDevice::ModifyEngineState(
   };
 
   int32_t return_result;
-  if (state.prev.render_mode == state.next.render_mode) {
+  // Check permission passively before stopping playout or releasing the
+  // manual graph. The session category still depends on WillEnable.
+  if (state.NeedsMicrophonePermission() && !IsMicrophonePermissionAuthorized()) {
+    return_result = kAudioEngineErrorInsufficientDevicePermission;
+  } else if (defer_rebuild) {
+    // Keep the latest demand until interruption end. A full stop cancels it.
+    engine_state_ = new_state;
+    needs_rebuild_ = new_state.input_enabled || new_state.output_enabled ||
+                     new_state.input_enabled_persistent_mode;
+    return 0;
+  } else if (state.prev.render_mode == state.next.render_mode) {
     return_result = apply(state);
   } else {
     // Each side of a mode switch has its own graph. Finish releasing the
@@ -2520,24 +2522,10 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state, bool*
   }
 
   // --------------------------------------------------------------------------------------------
-  // Step: Check microphone permission and audio session category
+  // Step: Check the session category after the observer configured it.
   //
-  if (plan.check_session_category) {
-    // Safety checks for device rendering mode with recording enabled
-    // At this point mic permissions / session should be configured for recording.
-    if (plan.check_microphone_permission) {
-      LOGI() << "Checking microphone permission...";
-      // Passively check the current authorization status to fail early without blocking.
-      // Requesting permission is the SDK's responsibility (gated to the foreground).
-      bool isAuthorized = IsMicrophonePermissionAuthorized();
-      LOGI() << "AudioEngine pre-enable check, mic permission authorized: "
-             << (isAuthorized ? "true" : "false");
-      if (!isAuthorized) {
-        return rollback(kAudioEngineErrorInsufficientDevicePermission);
-      }
-    }
-
 #if !TARGET_OS_OSX
+  if (plan.check_session_category) {
     NSString* category = [AVAudioSession sharedInstance].category;
     bool isCategoryValid = IsAudioSessionCategoryValid(category, state.next.IsInputEnabled(),
                                                        state.next.IsOutputEnabled());
@@ -2545,8 +2533,8 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state, bool*
     if (!isCategoryValid) {
       return rollback(kAudioEngineErrorAudioSessionInvalidCategory);
     }
-#endif
   }
+#endif
 
   // --------------------------------------------------------------------------------------------
   // Step: Configure Voice-Processing I/O
@@ -3167,6 +3155,11 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state, bool*
     // end. Starting it again would register a second configuration observer.
     const bool resume_after_interruption =
         plan.start_engine_if_not_running && !engine_device_.running;
+    // The begin already stopped this engine. A failed resume cannot roll
+    // back to running or count on a second interruption end to retry.
+    if (resume_after_interruption && state.prev.IsAnyRunning()) {
+      destructive_step_ran = true;
+    }
     if (plan.start_engine || resume_after_interruption) {
       if (observer_ != nullptr) {
         int32_t result = observer_->OnEngineWillStart(engine_device_, state.next.IsOutputEnabled(),

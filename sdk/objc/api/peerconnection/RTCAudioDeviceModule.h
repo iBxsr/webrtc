@@ -146,7 +146,7 @@ RTC_OBJC_EXPORT @protocol RTC_OBJC_TYPE
 // is only logged, and the operation completes.
 //
 // An operation can fail after it stopped or released the engine, for example
-// when the start after an engine recreate fails. The module then tears down
+// when a recreate or a resume after interruption fails. The module tears down
 // the engine, keeps the requested state and returns the error. It reports a
 // full disable if the delegate still holds an enable and there is an accepted
 // engine to pass. If `didCreateEngine` rejects a replacement after the old

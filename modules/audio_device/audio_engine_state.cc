@@ -133,7 +133,6 @@ TransitionPlan PlanDeviceTransition(const EngineStateUpdate& update) {
       next.IsAnyEnabled() && (!prev.IsAnyEnabled() || plan.recreate_engine);
 
   plan.will_enable = update.DidAnyEnable();
-  plan.check_microphone_permission = update.DidEnableInput();
   plan.check_session_category = update.DidAnyEnable();
 
   plan.configure_voice_processing =

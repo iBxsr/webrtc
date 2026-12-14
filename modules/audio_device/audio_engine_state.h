@@ -129,6 +129,13 @@ struct EngineStateUpdate {
 
   bool DidEnableInput() const { return !prev.IsInputEnabled() && next.IsInputEnabled(); }
 
+  // Check before changing either graph. Manual input does not use the
+  // microphone even when both rendering modes have input enabled.
+  bool NeedsMicrophonePermission() const {
+    return next.render_mode == RenderMode::Device && next.IsInputEnabled() &&
+           (prev.render_mode == RenderMode::Manual || !prev.IsInputEnabled());
+  }
+
   bool DidDisableOutput() const { return prev.IsOutputEnabled() && !next.IsOutputEnabled(); }
 
   bool DidDisableInput() const { return prev.IsInputEnabled() && !next.IsInputEnabled(); }
@@ -210,7 +217,6 @@ struct TransitionPlan {
 
   // Fire OnEngineWillEnable, then check the session for the enable.
   bool will_enable = false;
-  bool check_microphone_permission = false;
   bool check_session_category = false;
 
   bool configure_voice_processing = false;

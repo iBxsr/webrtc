@@ -113,10 +113,21 @@ class RecordingObserver : public AudioDeviceObserver {
   int nil_engine_calls_ = 0;
 };
 
+// Keep permission tests independent of the host's privacy settings. Tests
+// simulating a grant reject the enable hook before opening the microphone.
+class TestAudioEngineDevice : public AudioEngineDevice {
+ public:
+  using AudioEngineDevice::AudioEngineDevice;
+  bool microphone_authorized = false;
+
+ private:
+  bool IsMicrophonePermissionAuthorized() override { return microphone_authorized; }
+};
+
 class AudioEngineDeviceTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    adm_ = make_ref_counted<AudioEngineDevice>(env_, /*voice_processing_bypassed=*/false);
+    adm_ = make_ref_counted<TestAudioEngineDevice>(env_, /*voice_processing_bypassed=*/false);
     ASSERT_EQ(adm_->Init(), 0);
     adm_->SetObserver(&observer_);
   }
@@ -169,7 +180,7 @@ class AudioEngineDeviceTest : public ::testing::Test {
   // Makes the test thread the current thread, the ADM thread.
   test::RunLoop run_loop_;
   const Environment env_ = CreateEnvironment();
-  scoped_refptr<AudioEngineDevice> adm_;
+  scoped_refptr<TestAudioEngineDevice> adm_;
   RecordingObserver observer_;
 };
 
@@ -232,9 +243,7 @@ TEST_F(AudioEngineDeviceTest, FailedStartFromIdleRollsBackTheEnable) {
   EXPECT_TRUE(adm_->IsEngineRunning());
 }
 
-// Interruption end with a failed restart. The stop ran at the begin, so the
-// end itself stops nothing, and it commits nothing on failure: the next end
-// restarts.
+// The session interruption has ended even if the engine fails to resume.
 TEST_F(AudioEngineDeviceTest, FailedRestartAtInterruptionEnd) {
   StartPlayoutOrSkip();
   if (IsSkipped()) return;
@@ -247,15 +256,64 @@ TEST_F(AudioEngineDeviceTest, FailedRestartAtInterruptionEnd) {
   FailEngineStartOnce();
   adm_->OnInterruptionEnd(true);
   ProcessPendingTasks();
-  EXPECT_THAT(observer_.TakeCalls(), ElementsAre("WillStart(1,0)"));
-  EXPECT_TRUE(adm_->IsInterrupted());
+  EXPECT_THAT(observer_.TakeCalls(),
+              ElementsAre("WillStart(1,0)", "DidDisable(0,0)", "WillRelease"));
+  EXPECT_FALSE(adm_->IsInterrupted());
+  EXPECT_FALSE(adm_->Playing());
   EXPECT_FALSE(adm_->IsEngineRunning());
 
-  adm_->OnInterruptionEnd(true);
-  ProcessPendingTasks();
-  EXPECT_THAT(observer_.TakeCalls(), ElementsAre("WillStart(1,0)"));
+  // A second failure must not strand playout waiting for another end.
+  observer_.FailOnce("WillStart");
+  EXPECT_EQ(RecreateForDefaultDeviceChange(), kHookError);
+  EXPECT_FALSE(adm_->IsInterrupted());
+  EXPECT_EQ(adm_->StartPlayout(), 0);
+  EXPECT_TRUE(adm_->Playing());
   EXPECT_FALSE(adm_->IsInterrupted());
   EXPECT_TRUE(adm_->IsEngineRunning());
+}
+
+TEST_F(AudioEngineDeviceTest, DeniedMicrophoneLeavesPlayoutRunning) {
+  StartPlayoutOrSkip();
+  if (IsSkipped()) return;
+  const auto before = State();
+  EXPECT_EQ(adm_->InitAndStartRecording(), kAudioEngineErrorInsufficientDevicePermission);
+  EXPECT_EQ(State(), before);
+  EXPECT_TRUE(adm_->IsEngineRunning());
+  EXPECT_EQ(adm_->SetInitRecordingPersistentMode(true),
+            kAudioEngineErrorInsufficientDevicePermission);
+  EXPECT_EQ(adm_->StartPlayout(), 0);
+  EXPECT_EQ(State(), before);
+  EXPECT_TRUE(adm_->Playing());
+  EXPECT_FALSE(adm_->Recording());
+  EXPECT_THAT(observer_.TakeCalls(), IsEmpty());
+}
+
+TEST_F(AudioEngineDeviceTest, DeniedDeviceInputKeepsManualGraph) {
+  ASSERT_EQ(adm_->SetManualRenderingMode(true), 0);
+  ASSERT_EQ(adm_->InitRecording(), 0);
+  const auto before = State();
+  observer_.TakeCalls();
+  EXPECT_EQ(adm_->SetManualRenderingMode(false), kAudioEngineErrorInsufficientDevicePermission);
+  EXPECT_EQ(State(), before);
+  EXPECT_TRUE(adm_->RecordingIsInitialized());
+  EXPECT_THAT(observer_.TakeCalls(), IsEmpty());
+}
+
+TEST_F(AudioEngineDeviceTest, DeniedMicrophoneDuringInterruptionKeepsPendingPlayout) {
+  StartPlayoutOrSkip();
+  if (IsSkipped()) return;
+  FailEngineStartOnce();
+  ASSERT_EQ(RecreateForDefaultDeviceChange(), kAudioEnginePlayoutStartError);
+  adm_->OnInterruptionBegin(0);
+  ProcessPendingTasks();
+  observer_.TakeCalls();
+  EXPECT_EQ(adm_->InitAndStartRecording(), kAudioEngineErrorInsufficientDevicePermission);
+  EXPECT_FALSE(State().input_enabled);
+  EXPECT_THAT(observer_.TakeCalls(), IsEmpty());
+  adm_->OnInterruptionEnd(true);
+  ProcessPendingTasks();
+  EXPECT_TRUE(adm_->IsEngineRunning());
+  EXPECT_FALSE(adm_->Recording());
 }
 
 // Failures during an engine recreate, after the running engine was stopped and
@@ -385,6 +443,7 @@ INSTANTIATE_TEST_SUITE_P(
 TEST_F(AudioEngineDeviceTest, TerminateDoesNotRebuildPendingRecording) {
   StartPlayoutOrSkip();
   if (IsSkipped()) return;
+  adm_->microphone_authorized = true;
   observer_.FailOnce("WillEnable");
   ASSERT_EQ(adm_->InitAndStartRecording(), kHookError);
   ASSERT_TRUE(State().input_running);
@@ -402,6 +461,7 @@ TEST_F(AudioEngineDeviceTest, TerminateDoesNotRebuildPendingRecording) {
 TEST_F(AudioEngineDeviceTest, TerminateClearsPendingPreparedInput) {
   StartPlayoutOrSkip();
   if (IsSkipped()) return;
+  adm_->microphone_authorized = true;
   observer_.FailOnce("WillEnable");
   ASSERT_EQ(adm_->SetInitRecordingPersistentMode(true), kHookError);
   ASSERT_TRUE(State().input_enabled_persistent_mode);
@@ -418,6 +478,7 @@ TEST_F(AudioEngineDeviceTest, TerminateClearsPendingPreparedInput) {
 TEST_F(AudioEngineDeviceTest, FailedPlayoutRebuildHonorsStopRecording) {
   StartPlayoutOrSkip();
   if (IsSkipped()) return;
+  adm_->microphone_authorized = true;
   observer_.FailOnce("WillEnable");
   ASSERT_EQ(adm_->InitAndStartRecording(), kHookError);
   ASSERT_TRUE(State().input_running);

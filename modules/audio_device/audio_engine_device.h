@@ -282,7 +282,8 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   // - A transition that fails before any step stopped or released something
   //   rolls back and commits nothing, except for cancellations and interruption
   //   state during a pending rebuild (see AfterFailedRebuild).
-  // - A transition that fails after such a step cannot roll back to the
+  // - A transition that fails after such a step (including a stop at
+  //   interruption begin followed by a failed resume) cannot roll back to the
   //   previous state, because a stopped or released engine is not restored.
   //   The module then tears the engine down to a baseline, commits the
   //   requested state with `needs_rebuild_` set, and returns the error. So
@@ -355,7 +356,7 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   std::vector<std::string> input_device_labels_;
 #endif
 
-  bool IsMicrophonePermissionAuthorized();
+  virtual bool IsMicrophonePermissionAuthorized();
 
 #if !TARGET_OS_OSX
   bool IsAudioSessionCategoryValid(NSString* category, bool is_input_enabled,

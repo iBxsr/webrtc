@@ -43,7 +43,6 @@ std::vector<std::string> Steps(const TransitionPlan& plan) {
   add(plan.release_engine, "release");
   add(plan.create_engine, "create");
   add(plan.will_enable, "will_enable");
-  add(plan.check_microphone_permission, "check_permission");
   add(plan.check_session_category, "check_category");
   add(plan.configure_voice_processing, "configure_vp");
   add(plan.enable_output, "enable_output");
@@ -64,7 +63,12 @@ std::vector<std::string> Steps(const TransitionPlan& plan) {
 }
 
 std::vector<std::string> Plan(const EngineState& prev, const EngineState& next) {
-  return Steps(PlanDeviceTransition({prev, next}));
+  const EngineStateUpdate update{prev, next};
+  auto steps = Steps(PlanDeviceTransition(update));
+  if (update.NeedsMicrophonePermission()) {
+    steps.insert(steps.begin(), "check_permission");
+  }
+  return steps;
 }
 
 EngineState Idle() {
@@ -330,7 +334,7 @@ TEST(AudioEngineStateTest, StopPlayout) {
 
 TEST(AudioEngineStateTest, InitAndStartRecordingFromIdle) {
   EXPECT_THAT(Plan(Idle(), Recording()),
-              ElementsAre("create", "will_enable", "check_permission", "check_category",
+              ElementsAre("check_permission", "create", "will_enable", "check_category",
                           "configure_vp", "enable_output", "enable_input", "ducking", "vp_bypass",
                           "agc", "devices", "start_playout_buffer", "start_record_buffer",
                           "start"));
@@ -344,7 +348,7 @@ TEST(AudioEngineStateTest, StartRecordingWhilePlaying) {
   // Enabling input changes the graph, so the engine restarts. Output stays
   // enabled, so no recreate and no new engine.
   EXPECT_THAT(Plan(Playing(), next),
-              ElementsAre("stop", "will_enable", "check_permission", "check_category",
+              ElementsAre("check_permission", "stop", "will_enable", "check_category",
                           "configure_vp", "enable_input", "ducking", "vp_bypass", "agc",
                           "start_playout_buffer", "start_record_buffer", "start"));
 }
@@ -383,7 +387,7 @@ TEST(AudioEngineStateTest, RestartModeUnmuteWhilePlaying) {
   EngineState next = prev;
   next.input_muted = false;
   EXPECT_THAT(Plan(prev, next),
-              ElementsAre("stop", "will_enable", "check_permission", "check_category",
+              ElementsAre("check_permission", "stop", "will_enable", "check_category",
                           "configure_vp", "enable_input", "ducking", "vp_bypass", "agc",
                           "start_playout_buffer", "start_record_buffer", "start"));
 }
@@ -461,7 +465,7 @@ TEST(AudioEngineStateTest, AvailabilityBackOn) {
   prev.input_available = false;
   prev.output_available = false;
   EXPECT_THAT(Plan(prev, PlayingAndRecording()), ElementsAre(
-      "create", "will_enable", "check_permission", "check_category", "configure_vp",
+      "check_permission", "create", "will_enable", "check_category", "configure_vp",
       "enable_output", "enable_input", "ducking", "vp_bypass", "agc", "devices",
       "start_playout_buffer", "start_record_buffer", "start"));
 }

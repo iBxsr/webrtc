@@ -307,7 +307,7 @@ class AudioDeviceObserver {
   // is only logged, and the operation completes.
   //
   // An operation can fail after it stopped or released the engine, for
-  // example when the start after an engine recreate fails. The previous state
+  // example when a recreate or a resume after interruption fails. The previous state
   // cannot be restored then, so the ADM tears down the engine, keeps the
   // requested state and returns the error. It reports a full disable if the
   // observer still holds an enable and there is an accepted engine to pass.
