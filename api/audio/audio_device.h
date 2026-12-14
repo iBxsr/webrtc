@@ -307,8 +307,8 @@ class AudioDeviceObserver {
   // is only logged, and the operation completes.
   //
   // An operation can fail after it stopped or released the engine, for
-  // example when a recreate or a resume after interruption fails. The previous state
-  // cannot be restored then, so the ADM tears down the engine, keeps the
+  // example when a recreate or a resume after interruption fails. The ADM
+  // cannot restore the previous state, so it tears down the engine, keeps the
   // requested state and returns the error. It reports a full disable if the
   // observer still holds an enable and there is an accepted engine to pass.
   // If OnEngineDidCreate rejects a replacement after the old engine was
@@ -342,11 +342,10 @@ class AudioDeviceObserver {
   }
 
   // `playout_enabled` and `recording_enabled` describe the state the engine is
-  // left in. Also called when an enable operation fails after a successful
-  // OnEngineWillEnable, with the state from before that operation, so the
-  // observer can release what it acquired in OnEngineWillEnable. No call
-  // follows an OnEngineWillEnable that returns an error, so an observer must
-  // not hold anything for that operation when it fails.
+  // left in. If setup fails after OnEngineWillEnable succeeded, rollback
+  // reports the previous state when restored, or a full disable on teardown.
+  // A failed OnEngineWillEnable must release its own acquisitions. Teardown
+  // can still disable an earlier successful enable.
   virtual int32_t OnEngineDidDisable(AVAudioEngine* engine, bool playout_enabled,
                                      bool recording_enabled) {
     return 0;

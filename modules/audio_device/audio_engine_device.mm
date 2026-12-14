@@ -2491,16 +2491,13 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state, bool*
       LOGE() << "Call to OnEngineWillEnable returned error: " << result;
       return rollback(result);
     }
-    rollback_actions.push_back([this, state]() {
+    observer_enabled = true;
+    rollback_actions.push_back([this, state, &destructive_step_ran]() {
       RTC_DCHECK_RUN_ON(thread_);
-      // Compensate the observer if a later step of this enable operation fails.
-      // It may have configured and activated the audio session for the enable
-      // that will now never happen, and without this call it is never told the
-      // engine rolled back. Reuses OnEngineDidDisable with the previous state so
-      // existing observers release what they acquired without adopting a new
-      // callback. The result is only logged since the rollback itself cannot be
-      // aborted.
-      if (observer_ != nullptr) {
+      // Only restore the observer's previous state when the graph can be
+      // restored too. Otherwise the create rollback or final teardown
+      // reports a single full disable on the last accepted engine.
+      if (!destructive_step_ran && observer_ != nullptr) {
         LOGW() << "Enable rolled back after OnEngineWillEnable, notifying observer";
         int32_t result = observer_->OnEngineDidDisable(engine_device_, state.prev.IsOutputEnabled(),
                                                        state.prev.IsInputEnabled());

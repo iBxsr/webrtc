@@ -114,7 +114,7 @@ class RecordingObserver : public AudioDeviceObserver {
 };
 
 // Keep permission tests independent of the host's privacy settings. Tests
-// simulating a grant reject the enable hook before opening the microphone.
+// simulating a grant reject a setup hook before opening the microphone.
 class TestAudioEngineDevice : public AudioEngineDevice {
  public:
   using AudioEngineDevice::AudioEngineDevice;
@@ -439,6 +439,23 @@ INSTANTIATE_TEST_SUITE_P(
         // observer keeps its enable, and the rebuild enables again.
         RecreateFailure{"DidCreate", "DidCreate", {"DidStop(1,0)", "WillRelease", "DidCreate!"}}),
     [](const ::testing::TestParamInfo<RecreateFailure>& info) { return info.param.name; });
+
+TEST_F(AudioEngineDeviceTest, FailedRecreateAfterEnableReportsOnlyFullDisable) {
+  StartPlayoutOrSkip();
+  if (IsSkipped()) return;
+  auto next = State();
+  // Changing VP recreates the engine. Fail the output connection before
+  // input setup, with voice processing disabled on the replacement.
+  next.voice_processing_enabled = false;
+  next.input_enabled = true;
+  adm_->microphone_authorized = true;
+  observer_.FailOnce("WillConnectOutput");
+  ASSERT_EQ(adm_->SetEngineState(next), kHookError);
+  EXPECT_THAT(observer_.TakeCalls(),
+              ElementsAre("DidStop(1,1)", "WillRelease", "DidCreate", "WillEnable(1,1)",
+                          "WillConnectOutput!", "DidDisable(0,0)", "WillRelease"));
+  EXPECT_FALSE(adm_->IsEngineRunning());
+}
 
 TEST_F(AudioEngineDeviceTest, TerminateDoesNotRebuildPendingRecording) {
   StartPlayoutOrSkip();
