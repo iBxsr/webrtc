@@ -674,6 +674,24 @@ TEST(AudioEngineStateTest, FailedRebuildCannotAddDemandOrUnmute) {
   EXPECT_EQ(AfterFailedRebuild(pending, requested), pending);
 }
 
+TEST(AudioEngineStateTest, FailedRebuildKeepsFallbackToDefaultDevices) {
+  EngineState pending = PlayingAndRecording();
+  pending.output_device_id = 42;
+  pending.input_device_id = 43;
+  EngineState requested = pending;
+  requested.output_device_id = 0;
+  pending = AfterFailedRebuild(pending, requested);
+  EXPECT_TRUE(pending.IsOutputDefaultDevice());
+  EXPECT_EQ(pending.input_device_id, 43u);
+
+  requested = pending;
+  requested.input_device_id = 0;
+  pending = AfterFailedRebuild(pending, requested);
+  EXPECT_TRUE(pending.IsInputDefaultDevice());
+  EXPECT_TRUE(pending.IsOutputDefaultDevice());
+  EXPECT_EQ(pending, PlayingAndRecording());
+}
+
 TEST(AudioEngineStateTest, StopWhileRebuildPendingTouchesNoEngine) {
   TransitionPlan plan = PlanDeviceTransition({RebuildBaseline(Playing()), Idle()});
   EXPECT_FALSE(plan.stop_engine);

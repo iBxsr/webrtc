@@ -20,6 +20,7 @@
 #include "audio_engine_device.h"
 
 #include <mach/mach_time.h>
+#include <algorithm>
 #include <cmath>
 #include <ios>
 #include <sstream>
@@ -266,32 +267,21 @@ void AudioEngineDevice::HandleDeviceListenerEvent(AudioObjectPropertySelector se
           old_input_device_ids != input_device_ids_) {
         LOGI() << "Did update devices";
 
-        // Current device
-        if (engine_state_.output_device_id != kAudioObjectUnknown) {
-          bool contains = std::binary_search(output_device_ids_.begin(), output_device_ids_.end(),
-                                             engine_state_.output_device_id);
-          if (!contains) {
-            int32_t result = ModifyEngineState([](EngineState state) -> EngineState {
-              state.output_device_id = kAudioObjectUnknown;
-              return state;
-            });
-            if (result != 0) {
-              LOGE() << "Failed to reset output device ID, error: " << result;
-            }
-          }
-        }
-
-        if (engine_state_.input_device_id != kAudioObjectUnknown) {
-          bool contains = std::binary_search(input_device_ids_.begin(), input_device_ids_.end(),
-                                             engine_state_.input_device_id);
-          if (!contains) {
-            int32_t result = ModifyEngineState([](EngineState state) -> EngineState {
-              state.input_device_id = kAudioObjectUnknown;
-              return state;
-            });
-            if (result != 0) {
-              LOGE() << "Failed to reset input device ID, error: " << result;
-            }
+        // One unplug can remove both sides. Rebuilding between the two
+        // updates would try to bind the other side to a missing device.
+        auto missing = [](const auto& ids, AudioObjectID id) {
+          return id != kAudioObjectUnknown && std::find(ids.begin(), ids.end(), id) == ids.end();
+        };
+        const bool reset_output = missing(output_device_ids_, engine_state_.output_device_id);
+        const bool reset_input = missing(input_device_ids_, engine_state_.input_device_id);
+        if (reset_output || reset_input) {
+          int32_t result = ModifyEngineState([reset_output, reset_input](EngineState state) {
+            if (reset_output) state.output_device_id = kAudioObjectUnknown;
+            if (reset_input) state.input_device_id = kAudioObjectUnknown;
+            return state;
+          });
+          if (result != 0) {
+            LOGE() << "Failed to reset missing device IDs, error: " << result;
           }
         }
 
@@ -1827,8 +1817,7 @@ int32_t AudioEngineDevice::ModifyEngineState(
   } else if (defer_rebuild) {
     // Keep the latest demand until interruption end. A full stop cancels it.
     engine_state_ = new_state;
-    needs_rebuild_ = new_state.input_enabled || new_state.output_enabled ||
-                     new_state.input_enabled_persistent_mode;
+    needs_rebuild_ = new_state.HasPendingDemand();
     return 0;
   } else if (state.prev.render_mode == state.next.render_mode) {
     return_result = apply(state);
@@ -1891,6 +1880,7 @@ int32_t AudioEngineDevice::ModifyEngineState(
     // not undo a stop, a mute, a withdrawal of availability or the end of
     // an interruption. Do not pick up new demand from a failed retry.
     engine_state_ = audio_engine::AfterFailedRebuild(old_state, new_state);
+    needs_rebuild_ = engine_state_.HasPendingDemand();
   }
 
   return return_result;

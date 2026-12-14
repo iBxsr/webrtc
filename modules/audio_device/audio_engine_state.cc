@@ -200,6 +200,9 @@ EngineState AfterFailedRebuild(EngineState pending, const EngineState& requested
   pending.output_available &= requested.output_available;
   pending.input_muted |= requested.input_muted;
   pending.is_interrupted = requested.is_interrupted;
+  // A removed device cannot be restored by rolling back the retry.
+  if (requested.IsInputDefaultDevice()) pending.input_device_id = 0;
+  if (requested.IsOutputDefaultDevice()) pending.output_device_id = 0;
   return pending;
 }
 

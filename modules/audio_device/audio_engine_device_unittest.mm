@@ -498,6 +498,29 @@ TEST_F(AudioEngineDeviceTest, FailedPlayoutRebuildHonorsStopRecording) {
   EXPECT_FALSE(adm_->Recording());
 }
 
+TEST_F(AudioEngineDeviceTest, FailedDemandSwapCancelsLastPendingRequest) {
+  StartPlayoutOrSkip();
+  if (IsSkipped()) return;
+  FailEngineStartOnce();
+  ASSERT_EQ(RecreateForDefaultDeviceChange(), kAudioEnginePlayoutStartError);
+
+  auto swap = State();
+  swap.output_enabled = swap.output_running = false;
+  swap.input_enabled = swap.input_running = true;
+  ASSERT_EQ(adm_->SetEngineState(swap), kAudioEngineErrorInsufficientDevicePermission);
+  const auto idle = State();
+  ASSERT_FALSE(idle.IsAnyEnabled());
+
+  // An idle graph has nothing pending. A failed fresh request must roll
+  // back the entire change, including the change to input availability.
+  auto next = idle;
+  next.output_enabled = true;
+  next.input_available = false;
+  observer_.FailOnce("WillEnable");
+  EXPECT_EQ(adm_->SetEngineState(next), kHookError);
+  EXPECT_EQ(State(), idle);
+}
+
 // A failed retry of an identical request leaves the rebuild pending.
 TEST_F(AudioEngineDeviceTest, FailedRebuildKeepsTheRebuildPending) {
   StartPlayoutOrSkip();

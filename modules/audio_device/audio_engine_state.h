@@ -114,6 +114,11 @@ struct EngineState {
   bool IsAnyEnabled() const { return IsInputEnabled() || IsOutputEnabled(); }
   bool IsAnyRunning() const { return IsInputRunning() || IsOutputRunning(); }
 
+  // Requested work survives a temporary mute or loss of availability.
+  bool HasPendingDemand() const {
+    return input_enabled || output_enabled || input_enabled_persistent_mode;
+  }
+
   bool IsOutputDefaultDevice() const { return output_device_id == 0; }
   bool IsInputDefaultDevice() const { return input_device_id == 0; }
 };
@@ -263,8 +268,8 @@ TransitionPlan PlanDeviceTransition(const EngineStateUpdate& update);
 // same state to drop every request in a single transition.
 EngineState RebuildBaseline(const EngineState& committed);
 
-// After a failed retry, keep cancellations and the latest interruption
-// state without accepting new capture or playout requests.
+// A failed retry keeps cancellations, device fallback and the latest
+// interruption state without accepting new capture or playout requests.
 EngineState AfterFailedRebuild(EngineState pending, const EngineState& requested);
 
 }  // namespace audio_engine
