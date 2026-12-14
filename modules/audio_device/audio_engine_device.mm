@@ -1819,56 +1819,30 @@ int32_t AudioEngineDevice::ModifyEngineState(
   EngineStateUpdate state = {
       needs_rebuild_ ? audio_engine::RebuildBaseline(old_state) : old_state, new_state};
 
-  int32_t shutdown_result = 0;
-  int32_t startup_result = 0;
-  // Set when a device transition failed after a step that stopped or released
-  // something, and the engine was torn down.
   bool needs_rebuild = false;
+  auto apply = [this, &needs_rebuild](const EngineStateUpdate& update) {
+    RTC_DCHECK_RUN_ON(thread_);
+    return update.next.render_mode == RenderMode::Manual
+               ? ApplyManualEngineState(update)
+               : ApplyDeviceEngineState(update, &needs_rebuild);
+  };
 
-  // Did switch Device -> Manual rendering
-  if (state.DidEnableManualRenderingMode()) {
-    EngineStateUpdate shutdown_state = state;                  // Copy current state
-    shutdown_state.next = {};                                  // Reset next state to default
-    shutdown_result = ApplyDeviceEngineState(shutdown_state, &needs_rebuild);  // Shutdown device rendering
-    if (shutdown_result != 0) {
-      LOGE() << "ModifyEngineState: Failed to shutdown device rendering, error: "
-             << shutdown_result;
-    }
-    EngineStateUpdate startup_state = state;                 // Copy current state
-    startup_state.prev = {};                                 // Reset prev state to default
-    startup_result = ApplyManualEngineState(startup_state);  // Start manual mode
-    if (startup_result != 0) {
-      LOGE() << "ModifyEngineState: Failed to start manual mode, error: " << startup_result;
-    }
-  } else if (state.DidEnableDeviceRenderingMode()) {
-    EngineStateUpdate shutdown_state = state;
-    shutdown_state.next = {};                                  // Reset next state to default
-    shutdown_result = ApplyManualEngineState(shutdown_state);  // Shutdown manual rendering
-    if (shutdown_result != 0) {
-      LOGE() << "ModifyEngineState: Failed to shutdown manual rendering, error: "
-             << shutdown_result;
-    }
-    EngineStateUpdate startup_state = state;                 // Copy current state
-    startup_state.prev = {};                                 // Reset prev state to default
-    startup_result = ApplyDeviceEngineState(startup_state, &needs_rebuild);  // Start device mode
-    if (startup_result != 0) {
-      LOGE() << "ModifyEngineState: Failed to start device mode, error: " << startup_result;
-    }
-  } else if (new_state.render_mode == RenderMode::Device) {
-    shutdown_result = ApplyDeviceEngineState(state, &needs_rebuild);
-    if (shutdown_result != 0) {
-      LOGE() << "ModifyEngineState: Failed to update state in device mode, error: "
-             << shutdown_result;
-    }
-  } else if (new_state.render_mode == RenderMode::Manual) {
-    startup_result = ApplyManualEngineState(state);
-    if (startup_result != 0) {
-      LOGE() << "ModifyEngineState: Failed to update state in manual mode, error: "
-             << startup_result;
+  int32_t return_result;
+  if (state.prev.render_mode == state.next.render_mode) {
+    return_result = apply(state);
+  } else {
+    // Each side of a mode switch has its own graph. Finish releasing the
+    // old one before attempting setup on the other side.
+    return_result = apply({state.prev, audio_engine::RebuildBaseline(state.prev)});
+    if (return_result == 0) {
+      return_result = apply({audio_engine::RebuildBaseline(state.next), state.next});
+      // Setup only sees an empty graph, so it cannot tell that the first
+      // half of this transition already released a working engine.
+      if (return_result != 0 && state.prev.IsAnyEnabled()) {
+        needs_rebuild = true;
+      }
     }
   }
-
-  int32_t return_result = shutdown_result != 0 ? shutdown_result : startup_result;
 
   // Additional checks for buffer state.
   if (return_result == 0) {

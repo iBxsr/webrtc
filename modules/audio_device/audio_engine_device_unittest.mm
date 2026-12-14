@@ -551,5 +551,60 @@ TEST_F(AudioEngineDeviceTest, FailedRebuildAtEndDoesNotRestoreTheInterruption) {
   EXPECT_FALSE(adm_->IsInterrupted());
 }
 
+// Keep both graphs stopped. Manual rendering enables its input graph for
+// output as well, but never uses a hardware microphone.
+TEST_F(AudioEngineDeviceTest, FailedSwitchToManualRebuildsOnIdenticalRequest) {
+  int32_t init = adm_->InitPlayout();
+  if (init == kAudioEnginePlayoutDeviceNotAvailableError) {
+    GTEST_SKIP() << "No output device";
+  }
+  ASSERT_EQ(init, 0);
+  observer_.TakeCalls();
+  observer_.FailOnce("WillConnectInput");
+  EXPECT_EQ(adm_->SetManualRenderingMode(true), kHookError);
+  EXPECT_THAT(observer_.TakeCalls(),
+              ElementsAre("DidDisable(0,0)", "WillRelease", "DidCreate", "WillEnable(1,1)",
+                          "WillConnectInput!", "DidDisable(0,0)", "WillRelease"));
+  EXPECT_FALSE(adm_->PlayoutIsInitialized());
+  EXPECT_TRUE(State().output_enabled);
+  EXPECT_EQ(State().render_mode, AudioEngineDevice::RenderMode::Manual);
+
+  ASSERT_EQ(adm_->SetManualRenderingMode(true), 0);
+  EXPECT_THAT(observer_.TakeCalls(),
+              ElementsAre("DidCreate", "WillEnable(1,1)", "WillConnectInput"));
+  EXPECT_TRUE(adm_->PlayoutIsInitialized());
+  ASSERT_EQ(adm_->Terminate(), 0);
+  EXPECT_THAT(observer_.TakeCalls(), ElementsAre("DidDisable(0,0)", "WillRelease"));
+}
+
+TEST_F(AudioEngineDeviceTest, FailedSwitchToDeviceCanBeCancelled) {
+  ASSERT_EQ(adm_->SetManualRenderingMode(true), 0);
+  ASSERT_EQ(adm_->InitPlayout(), 0);
+  observer_.TakeCalls();
+  observer_.FailOnce("WillEnable");
+  EXPECT_EQ(adm_->SetManualRenderingMode(false), kHookError);
+  EXPECT_THAT(observer_.TakeCalls(),
+              ElementsAre("DidDisable(0,0)", "WillRelease", "DidCreate", "WillEnable(1,0)!",
+                          "WillRelease"));
+  EXPECT_FALSE(adm_->PlayoutIsInitialized());
+  EXPECT_TRUE(State().output_enabled);
+  EXPECT_EQ(State().render_mode, AudioEngineDevice::RenderMode::Device);
+
+  EXPECT_EQ(adm_->StopPlayout(), 0);
+  EXPECT_THAT(observer_.TakeCalls(), IsEmpty());
+  EXPECT_FALSE(State().output_enabled);
+}
+
+TEST_F(AudioEngineDeviceTest, FailedSwitchFromIdleDoesNotCommitNewDemand) {
+  auto requested = State();
+  requested.output_enabled = true;
+  requested.render_mode = AudioEngineDevice::RenderMode::Manual;
+  observer_.FailOnce("WillEnable");
+  EXPECT_EQ(adm_->SetEngineState(requested), kHookError);
+  EXPECT_THAT(observer_.TakeCalls(), ElementsAre("DidCreate", "WillEnable(1,1)!", "WillRelease"));
+  EXPECT_FALSE(State().output_enabled);
+  EXPECT_EQ(State().render_mode, AudioEngineDevice::RenderMode::Device);
+}
+
 }  // namespace
 }  // namespace webrtc
