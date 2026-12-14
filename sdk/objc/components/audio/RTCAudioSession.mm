@@ -37,6 +37,10 @@ namespace {
 // locked, we need a separate variable to check that the mutex is locked in the
 // RTCAudioSession.
 ABSL_CONST_INIT thread_local bool mutex_locked = false;
+
+// An explicit activation that succeeded across an invalidation still needs
+// a final release, but it cannot satisfy the next activation from the cache.
+enum class ActivationState { kInactive, kActive, kUnconfirmed };
 }  // namespace
 
 @interface RTC_OBJC_TYPE (RTCAudioSession)
@@ -52,7 +56,7 @@ ABSL_CONST_INIT thread_local bool mutex_locked = false;
   AVAudioSession *_session;
   std::atomic<int> _activationCount;
   std::atomic<int> _webRTCSessionCount;
-  BOOL _isActive;
+  ActivationState _activationState;
   // Only system events and external reports invalidate an in-flight result.
   // Check the generation, count and cached state together under @synchronized.
   uint64_t _activationGeneration;
@@ -179,14 +183,19 @@ ABSL_CONST_INIT thread_local bool mutex_locked = false;
   [self updateActiveState:^{
     ++self->_activationGeneration;
     self->_activationCount += delta;
-    self->_isActive = active;
+    self->_activationState =
+        active ? ActivationState::kActive : ActivationState::kInactive;
   }];
 }
 
-- (BOOL)isActive {
+- (ActivationState)activationState {
   @synchronized(self) {
-    return _isActive;
+    return _activationState;
   }
+}
+
+- (BOOL)isActive {
+  return self.activationState == ActivationState::kActive;
 }
 
 - (void)setUseManualAudio:(BOOL)useManualAudio {
@@ -389,7 +398,9 @@ ABSL_CONST_INIT thread_local bool mutex_locked = false;
   @synchronized(self) {
     generation = _activationGeneration;
     count = _activationCount.load();
-    shouldSetActive = active ? !_isActive : (_isActive && count == 1);
+    shouldSetActive = active ?
+        _activationState != ActivationState::kActive :
+        (count == 1 && _activationState != ActivationState::kInactive);
     // A release consumes its count even on failure. Commit it before another
     // event or delegate can observe the departing owner.
     if (!active) {
@@ -849,16 +860,32 @@ ABSL_CONST_INIT thread_local bool mutex_locked = false;
 - (BOOL)activateForGeneration:(uint64_t)generation
                       acquire:(BOOL)acquire
                         error:(NSError **)outError {
-  if (![self.session setActive:YES withOptions:0 error:outError]) return NO;
+  AVAudioSession *session = self.session;
+  if (!acquire) {
+    // Recovery may have been superseded before the system call, including
+    // by an observer of the preceding deactivation.
+    @synchronized(self) {
+      if (generation != _activationGeneration || _activationCount.load() <= 0) {
+        return YES;
+      }
+    }
+  }
+  if (![session setActive:YES withOptions:0 error:outError]) return NO;
 
   __block BOOL unused = NO;
   [self updateActiveState:^{
     if (acquire) [self incrementActivationCount];
     // External decisions supersede the result. Local releases still need
     // a matching system deactivation, even after a release and reacquire.
-    if (generation != self->_activationGeneration) return;
+    if (generation != self->_activationGeneration) {
+      if (acquire && self->_activationState == ActivationState::kInactive) {
+        self->_activationState = ActivationState::kUnconfirmed;
+      }
+      return;
+    }
     unused = !acquire && self->_activationCount.load() <= 0;
-    self->_isActive = !unused;
+    self->_activationState =
+        unused ? ActivationState::kInactive : ActivationState::kActive;
   }];
   if (unused) [self releaseUnusedActivation:generation];
   return YES;
@@ -869,30 +896,29 @@ ABSL_CONST_INIT thread_local bool mutex_locked = false;
   AVAudioSessionSetActiveOptions options =
       AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation;
   BOOL success = [self.session setActive:NO withOptions:options error:outError];
-  // An explicit release clears the estimate even when the system call fails.
-  if (self.isActive) {
-    [self updateActiveState:^{
-      if (generation == self->_activationGeneration &&
-          self->_activationCount.load() <= 0) {
-        self->_isActive = NO;
+  if (self.activationState == ActivationState::kInactive) return success;
+
+  __block BOOL restore = NO;
+  __block uint64_t restoreGeneration;
+  [self updateActiveState:^{
+    if (self->_activationCount.load() <= 0) {
+      // A final release consumes its claim even on failure.
+      if (generation == self->_activationGeneration) {
+        self->_activationState = ActivationState::kInactive;
       }
-    }];
-  }
-  // An external activation can bypass the configuration lock while iOS is
-  // deactivating. Restore it once without acquiring another owner.
-  @synchronized(self) {
-    if (!success || !_isActive || _activationCount.load() <= 0) return success;
-    generation = _activationGeneration;
-  }
+    } else if (success && self->_activationState == ActivationState::kActive) {
+      // A new owner arrived during deactivation. Invalidate before retrying
+      // so a failed restore cannot overwrite another successful activation.
+      self->_activationState = ActivationState::kInactive;
+      restoreGeneration = self->_activationGeneration;
+      restore = YES;
+    }
+  }];
   NSError *error = nil;
-  if (![self.session setActive:YES withOptions:0 error:&error]) {
+  if (restore &&
+      ![self activateForGeneration:restoreGeneration acquire:NO error:&error]) {
     RTCLogError(@"Failed to restore active session: %@",
                 error.localizedDescription);
-    [self updateActiveState:^{
-      if (generation == self->_activationGeneration) {
-        self->_isActive = NO;
-      }
-    }];
   }
   return success;
 }

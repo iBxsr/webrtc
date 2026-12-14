@@ -350,6 +350,7 @@
 (MediaServicesTesting)
 - (void)handleMediaServicesWereLost:(NSNotification *)notification;
 - (void)handleMediaServicesWereReset:(NSNotification *)notification;
+- (void)updateAudioSessionAfterEvent;
 @end
 
 @interface MediaServicesAudioSession : MockAVAudioSession
@@ -711,22 +712,72 @@
   [_session audioSessionDidDeactivate:_session.session];
 }
 
-- (void)testLossDuringExplicitActivationInvalidatesItsResult {
-  XCTAssertTrue([self setActive:NO]);
+- (void)testFailedRestorePreservesNewerSuccessfulRecovery {
   RTC_OBJC_TYPE(RTCAudioSession) *session = _session;
-  NSNotificationName name = AVAudioSessionMediaServicesWereLostNotification;
-  NSNotification *loss = [NSNotification notificationWithName:name
-                                                       object:session.session];
+  _avSession.didDeactivate = ^{
+    [session audioSessionDidActivate:session.session];
+  };
+  __block BOOL restoring = YES;
   _avSession.activate = ^BOOL {
-    [session handleMediaServicesWereLost:loss];
+    if (!restoring) return YES;
+    restoring = NO;
+    // An interruption ends before the failed restore returns.
+    [session updateAudioSessionAfterEvent];
+    return NO;
+  };
+  XCTAssertTrue([self setActive:NO]);
+  XCTAssertEqual(_avSession.activationAttempts, 3u);
+  XCTAssertEqual(_session.activationCount, 1);
+  XCTAssertTrue(_session.isActive);
+  XCTAssertTrue(_avSession.active);
+  [session audioSessionDidDeactivate:session.session];
+}
+
+- (void)activateDuringEvent:(void (^)(void))event {
+  XCTAssertTrue([self setActive:NO]);
+  _avSession.activate = ^BOOL {
+    event();
     return YES;
   };
   XCTAssertTrue([self setActive:YES]);
   _avSession.activate = nil;
   XCTAssertEqual(_session.activationCount, 1);
   XCTAssertFalse(_session.isActive);
+  XCTAssertTrue(_avSession.active);
+}
+
+- (void)testLossDuringExplicitActivationInvalidatesItsResult {
+  [self activateDuringEvent:^{
+    [self loseMediaServices];
+  }];
   XCTAssertTrue([self setActive:YES]);
   XCTAssertEqual(_avSession.activationAttempts, 3u);
+}
+
+- (void)testFinalReleaseAfterResetDuringExplicitActivation {
+  [self activateDuringEvent:^{
+    [self resetMediaServices];
+  }];
+  NSUInteger releases = _avSession.deactivationAttempts;
+  XCTAssertTrue([self setActive:NO]);
+  XCTAssertEqual(_avSession.deactivationAttempts, releases + 1);
+  XCTAssertEqual(_session.activationCount, 0);
+  XCTAssertFalse(_session.isActive);
+  XCTAssertFalse(_avSession.active);
+}
+
+- (void)testFailedRetryPreservesReleaseAfterLossDuringExplicitActivation {
+  [self activateDuringEvent:^{
+    [self loseMediaServices];
+  }];
+  _avSession.activate = ^BOOL {
+    return NO;
+  };
+  XCTAssertFalse([self setActive:YES]);
+  XCTAssertEqual(_session.activationCount, 1);
+  XCTAssertTrue([self setActive:NO]);
+  XCTAssertFalse(_avSession.active);
+  XCTAssertEqual(_session.activationCount, 0);
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath

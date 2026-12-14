@@ -158,7 +158,8 @@ RTC_OBJC_EXPORT
 
 /** Our best estimate of whether the session is active. Media services loss
  *  and reset invalidate this estimate without changing the activation count.
- *  A successful activation or a reported external activation sets it to YES.
+ *  An activation that succeeds across an invalidation still requires a
+ *  matching release, even if this estimate remains NO.
  */
 @property(nonatomic, readonly) BOOL isActive;
 
