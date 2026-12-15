@@ -56,6 +56,7 @@ NSString* const kAudioEngineInputMixerNodeKey = @"_audio_engine_input_mixer_node
 #define LOGI() RTC_LOG(LS_INFO) << "AudioEngineDevice::"
 #define LOGE() RTC_LOG(LS_ERROR) << "AudioEngineDevice::"
 #define LOGW() RTC_LOG(LS_WARNING) << "AudioEngineDevice::"
+#define LOGV() RTC_LOG(LS_VERBOSE) << "AudioEngineDevice::"
 
 const UInt16 kFixedPlayoutDelayEstimate = 0;
 const UInt16 kFixedRecordDelayEstimate = 0;
@@ -1633,28 +1634,33 @@ void AudioEngineDevice::StopDeviceEngineAudioUnits() {
   RTC_DCHECK_RUN_ON(thread_);
   RTC_DCHECK(engine_device_ != nil);
 
-  // A playout-only engine (for example a subscribe-only viewer) never
-  // instantiated its input node, so there is no input unit to stop and it must
-  // not be instantiated here.
-  if (AVAudioInputNode* input_node = InputNodeOrNil()) {
-    if (input_node.audioUnit != nullptr) {
-      OSStatus err = AudioOutputUnitStop(input_node.audioUnit);
-      if (err != noErr) {
-        LOGW() << "AudioOutputUnitStop (input) returned: " << err;
+  @try {
+    // A playout-only engine (for example a subscribe-only viewer) never
+    // instantiated its input node, so there is no input unit to stop and it must
+    // not be instantiated here.
+    if (AVAudioInputNode* input_node = InputNodeOrNil()) {
+      if (input_node.audioUnit != nullptr) {
+        OSStatus err = AudioOutputUnitStop(input_node.audioUnit);
+        if (err != noErr) {
+          LOGW() << "AudioOutputUnitStop (input) returned: " << err;
+        }
       }
     }
-  }
 
-  AVAudioOutputNode* output_node = engine_device_.outputNode;
-  if (output_node != nil && output_node.audioUnit != nullptr) {
-    OSStatus err = AudioOutputUnitStop(output_node.audioUnit);
-    if (err != noErr) {
-      LOGW() << "AudioOutputUnitStop (output) returned: " << err;
+    AVAudioOutputNode* output_node = engine_device_.outputNode;
+    if (output_node != nil && output_node.audioUnit != nullptr) {
+      OSStatus err = AudioOutputUnitStop(output_node.audioUnit);
+      if (err != noErr) {
+        LOGW() << "AudioOutputUnitStop (output) returned: " << err;
+      }
     }
+  } @catch (NSException* exception) {
+    LOGE() << "StopDeviceEngineAudioUnits caught exception: "
+           << (exception.reason ? exception.reason.UTF8String : "unknown");
   }
 }
 
-void AudioEngineDevice::TearDownAfterFailedTransition(bool observer_enabled) {
+void AudioEngineDevice::TearDownAfterFailedTransition(bool observer_enabled, bool notify_stopped) {
   RTC_DCHECK_RUN_ON(thread_);
   LOGW() << "Tearing down the engine after a failed transition, the next request rebuilds it";
 
@@ -1666,9 +1672,18 @@ void AudioEngineDevice::TearDownAfterFailedTransition(bool observer_enabled) {
     configuration_observer_ = nil;
   }
 
-  if (engine_device_ != nil && engine_device_.running) {
-    [engine_device_ stop];
-    if (observer_ != nullptr) {
+  if (engine_device_ != nil) {
+    bool was_running = false;
+    @try {
+      was_running = engine_device_.running;
+      if (was_running) {
+        [engine_device_ stop];
+      }
+    } @catch (NSException* exception) {
+      LOGE() << "TearDownAfterFailedTransition caught exception stopping engine: "
+             << (exception.reason ? exception.reason.UTF8String : "unknown");
+    }
+    if ((was_running || notify_stopped) && observer_ != nullptr) {
       int32_t result = observer_->OnEngineDidStop(engine_device_, false, false);
       if (result != 0) {
         // Teardown hooks cannot fail the operation, see AudioDeviceObserver.
@@ -1773,7 +1788,7 @@ void AudioEngineDevice::EnsureFineAudioBuffer() {
 }
 
 int32_t AudioEngineDevice::ModifyEngineState(
-    std::function<EngineState(EngineState)> state_transform) {
+    std::function<EngineState(EngineState)> state_transform, bool allow_start_retry) {
   RTC_DCHECK_RUN_ON(thread_);
 
   EngineState old_state = engine_state_;
@@ -1803,11 +1818,11 @@ int32_t AudioEngineDevice::ModifyEngineState(
       new_state};
 
   bool needs_rebuild = false;
-  auto apply = [this, &needs_rebuild](const EngineStateUpdate& update) {
+  auto apply = [this, &needs_rebuild, allow_start_retry](const EngineStateUpdate& update) {
     RTC_DCHECK_RUN_ON(thread_);
     return update.next.render_mode == RenderMode::Manual
                ? ApplyManualEngineState(update)
-               : ApplyDeviceEngineState(update, &needs_rebuild);
+               : ApplyDeviceEngineState(update, &needs_rebuild, allow_start_retry);
   };
 
   int32_t return_result;
@@ -2231,7 +2246,8 @@ int32_t AudioEngineDevice::ApplyManualEngineState(EngineStateUpdate state) {
   return 0;
 }
 
-int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state, bool* needs_rebuild) {
+int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state, bool* needs_rebuild,
+                                                  bool allow_start_retry) {
   RTC_DCHECK_RUN_ON(thread_);
   RTC_DCHECK(engine_manual_input_ == nullptr);
   RTC_DCHECK(needs_rebuild != nullptr);
@@ -3172,10 +3188,11 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state, bool*
 
       // Workaround for error -66637, when recovering from interruptions with categoryMode:
       // .mixWithOthers.
-      while (!start_result && start_retry_count < kStartEngineMaxRetries) {
+      const int max_attempts = allow_start_retry ? kStartEngineMaxRetries : 1;
+      while (!start_result && start_retry_count < max_attempts) {
         if (start_retry_count > 0) {
           LOGW() << "Retrying engine start (attempt " << (start_retry_count + 1) << "/"
-                 << kStartEngineMaxRetries << ")";
+                 << max_attempts << ")";
           usleep(kStartEngineRetryDelayMs * 1000);
         }
 
@@ -3248,7 +3265,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state, bool*
         });
 
       } else {
-        LOGE() << "Failed to start engine after " << kStartEngineMaxRetries << " attempts";
+        LOGE() << "Failed to start engine after " << max_attempts << " attempts";
         DebugAudioEngine();
         return rollback(kAudioEnginePlayoutStartError);
       }

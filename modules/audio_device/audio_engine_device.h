@@ -304,11 +304,13 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   EngineState engine_state_ RTC_GUARDED_BY(thread_);
   bool needs_rebuild_ RTC_GUARDED_BY(thread_) = false;
 
-  int32_t ModifyEngineState(std::function<EngineState(EngineState)> state_transform);
+  int32_t ModifyEngineState(std::function<EngineState(EngineState)> state_transform,
+                            bool allow_start_retry = true);
 
   // `needs_rebuild` is set when the transition failed after a step that
   // stopped or released something, and the engine was torn down.
-  int32_t ApplyDeviceEngineState(EngineStateUpdate state, bool* needs_rebuild);
+  int32_t ApplyDeviceEngineState(EngineStateUpdate state, bool* needs_rebuild,
+                                 bool allow_start_retry = true);
   int32_t ApplyManualEngineState(EngineStateUpdate state);
 
   // Brings the device engine to a known baseline after a failed transition:
@@ -318,7 +320,7 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   // enable. If an accepted engine remains, it gets OnEngineDidDisable
   // with nothing enabled. During a recreate, rollback sends the disable
   // before releasing the replacement if the observer accepted its creation.
-  void TearDownAfterFailedTransition(bool observer_enabled);
+  void TearDownAfterFailedTransition(bool observer_enabled, bool notify_stopped = false);
 
   // Recreates `fine_audio_buffer_` if null: the enable steps that create it and
   // the buffer-start steps that use it have different conditions.
