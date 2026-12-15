@@ -111,15 +111,22 @@ extern NSString* const kAudioEngineInputMixerNodeKey;
 
 class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver {
  public:
+  // Forward the enum types and their unscoped enumerators so class-qualified
+  // spellings like AudioEngineDevice::RestartEngine keep compiling.
   using RenderMode = audio_engine::RenderMode;
+  static constexpr RenderMode Device = audio_engine::Device;
+  static constexpr RenderMode Manual = audio_engine::Manual;
+
   using MuteMode = audio_engine::MuteMode;
+  static constexpr MuteMode VoiceProcessing = audio_engine::VoiceProcessing;
+  static constexpr MuteMode RestartEngine = audio_engine::RestartEngine;
+  static constexpr MuteMode InputMixer = audio_engine::InputMixer;
+
   using AudioDuckingLevel = audio_engine::AudioDuckingLevel;
-  // Callers name these enumerators through the class.
   static constexpr AudioDuckingLevel AudioDuckingLevelDefault = audio_engine::AudioDuckingLevelDefault;
   static constexpr AudioDuckingLevel AudioDuckingLevelMin = audio_engine::AudioDuckingLevelMin;
   static constexpr AudioDuckingLevel AudioDuckingLevelMid = audio_engine::AudioDuckingLevelMid;
   static constexpr AudioDuckingLevel AudioDuckingLevelMax = audio_engine::AudioDuckingLevelMax;
-
   // The state of the engine, see audio_engine_state.h.
   using EngineState = audio_engine::EngineState;
 
@@ -262,8 +269,8 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   // Test only. Steps of a device transition where a test can inject a failure
   // that an observer hook cannot cause.
   enum class FaultPoint {
-    // The engine start fails, as if -[AVAudioEngine startAndReturnError:]
-    // failed on every attempt.
+    // Fails the start step before -[AVAudioEngine startAndReturnError:] is
+    // attempted, rolling back with the returned error.
     kStartEngine,
   };
   // Test only. `injector` runs on the ADM thread at each fault point. A

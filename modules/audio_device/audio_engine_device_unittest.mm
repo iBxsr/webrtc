@@ -17,6 +17,7 @@
 #import <AVFAudio/AVFAudio.h>
 
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -220,7 +221,11 @@ TEST_F(AudioEngineDeviceTest, FailedEnableRollsBackAndCommitsNothing) {
   EXPECT_FALSE(State().output_enabled);
 
   // The same request is retried.
-  ASSERT_EQ(adm_->InitPlayout(), 0);
+  int32_t retry = adm_->InitPlayout();
+  if (retry == kAudioEnginePlayoutDeviceNotAvailableError) {
+    GTEST_SKIP() << "No output device";
+  }
+  ASSERT_EQ(retry, 0);
   ASSERT_EQ(adm_->StartPlayout(), 0);
   EXPECT_TRUE(adm_->IsEngineRunning());
 }
@@ -245,7 +250,7 @@ TEST_F(AudioEngineDeviceTest, FailedStartFromIdleRollsBackTheEnable) {
 
 // The session interruption has ended even if the engine fails to resume.
 TEST_F(AudioEngineDeviceTest, FailedRestartAtInterruptionEnd) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
 
   adm_->OnInterruptionBegin(0);
@@ -273,7 +278,7 @@ TEST_F(AudioEngineDeviceTest, FailedRestartAtInterruptionEnd) {
 }
 
 TEST_F(AudioEngineDeviceTest, DeniedMicrophoneLeavesPlayoutRunning) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   const auto before = State();
   EXPECT_EQ(adm_->InitAndStartRecording(), kAudioEngineErrorInsufficientDevicePermission);
@@ -300,7 +305,7 @@ TEST_F(AudioEngineDeviceTest, DeniedDeviceInputKeepsManualGraph) {
 }
 
 TEST_F(AudioEngineDeviceTest, DeniedMicrophoneDuringInterruptionKeepsPendingPlayout) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   FailEngineStartOnce();
   ASSERT_EQ(RecreateForDefaultDeviceChange(), kAudioEnginePlayoutStartError);
@@ -344,7 +349,7 @@ class AudioEngineDeviceRecreateFailureTest
 };
 
 TEST_P(AudioEngineDeviceRecreateFailureTest, CommitsTheRequestAndTearsDown) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   const uint32_t count_before = State().default_output_device_update_count;
 
@@ -359,7 +364,7 @@ TEST_P(AudioEngineDeviceRecreateFailureTest, CommitsTheRequestAndTearsDown) {
 }
 
 TEST_P(AudioEngineDeviceRecreateFailureTest, IdenticalRequestRebuilds) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
 
   FailRecreate();
@@ -376,7 +381,7 @@ TEST_P(AudioEngineDeviceRecreateFailureTest, IdenticalRequestRebuilds) {
 }
 
 TEST_P(AudioEngineDeviceRecreateFailureTest, RepeatingTheFailedRequestRebuilds) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
 
   FailRecreate();
@@ -390,7 +395,7 @@ TEST_P(AudioEngineDeviceRecreateFailureTest, RepeatingTheFailedRequestRebuilds) 
 }
 
 TEST_P(AudioEngineDeviceRecreateFailureTest, StopAfterFailureReleasesNothing) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
 
   FailRecreate();
@@ -407,7 +412,7 @@ TEST_P(AudioEngineDeviceRecreateFailureTest, StopAfterFailureReleasesNothing) {
 }
 
 TEST_P(AudioEngineDeviceRecreateFailureTest, TerminateAfterFailure) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
 
   FailRecreate();
@@ -415,7 +420,6 @@ TEST_P(AudioEngineDeviceRecreateFailureTest, TerminateAfterFailure) {
   EXPECT_EQ(adm_->Terminate(), 0);
   EXPECT_THAT(observer_.TakeCalls(), IsEmpty());
 }
-
 INSTANTIATE_TEST_SUITE_P(
     ,
     AudioEngineDeviceRecreateFailureTest,
@@ -441,7 +445,7 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<RecreateFailure>& info) { return info.param.name; });
 
 TEST_F(AudioEngineDeviceTest, FailedRecreateAfterEnableReportsOnlyFullDisable) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   auto next = State();
   // Changing VP recreates the engine. Fail the output connection before
@@ -458,7 +462,7 @@ TEST_F(AudioEngineDeviceTest, FailedRecreateAfterEnableReportsOnlyFullDisable) {
 }
 
 TEST_F(AudioEngineDeviceTest, TerminateDoesNotRebuildPendingRecording) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   adm_->microphone_authorized = true;
   observer_.FailOnce("WillEnable");
@@ -476,7 +480,7 @@ TEST_F(AudioEngineDeviceTest, TerminateDoesNotRebuildPendingRecording) {
 }
 
 TEST_F(AudioEngineDeviceTest, TerminateClearsPendingPreparedInput) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   adm_->microphone_authorized = true;
   observer_.FailOnce("WillEnable");
@@ -493,7 +497,7 @@ TEST_F(AudioEngineDeviceTest, TerminateClearsPendingPreparedInput) {
 }
 
 TEST_F(AudioEngineDeviceTest, FailedPlayoutRebuildHonorsStopRecording) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   adm_->microphone_authorized = true;
   observer_.FailOnce("WillEnable");
@@ -516,7 +520,7 @@ TEST_F(AudioEngineDeviceTest, FailedPlayoutRebuildHonorsStopRecording) {
 }
 
 TEST_F(AudioEngineDeviceTest, FailedDemandSwapCancelsLastPendingRequest) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   FailEngineStartOnce();
   ASSERT_EQ(RecreateForDefaultDeviceChange(), kAudioEnginePlayoutStartError);
@@ -540,7 +544,7 @@ TEST_F(AudioEngineDeviceTest, FailedDemandSwapCancelsLastPendingRequest) {
 
 // A failed retry of an identical request leaves the rebuild pending.
 TEST_F(AudioEngineDeviceTest, FailedRebuildKeepsTheRebuildPending) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   FailEngineStartOnce();
   EXPECT_EQ(RecreateForDefaultDeviceChange(), kAudioEnginePlayoutStartError);
@@ -561,7 +565,7 @@ TEST_F(AudioEngineDeviceTest, FailedRebuildKeepsTheRebuildPending) {
 // An interruption begin while a rebuild is pending starts nothing. The end
 // rebuilds.
 TEST_F(AudioEngineDeviceTest, InterruptionWhileRebuildPending) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   FailEngineStartOnce();
   EXPECT_EQ(RecreateForDefaultDeviceChange(), kAudioEnginePlayoutStartError);
@@ -591,7 +595,7 @@ TEST_F(AudioEngineDeviceTest, InterruptionWhileRebuildPending) {
 }
 
 TEST_F(AudioEngineDeviceTest, InterruptedRebuildWaitsForEndAndUsesLatestRequest) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   FailEngineStartOnce();
   ASSERT_EQ(RecreateForDefaultDeviceChange(), kAudioEnginePlayoutStartError);
@@ -620,7 +624,7 @@ TEST_F(AudioEngineDeviceTest, InterruptedRebuildWaitsForEndAndUsesLatestRequest)
 }
 
 TEST_F(AudioEngineDeviceTest, FullDisableDuringDeviceChangeReleasesOnce) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   auto stopped = State();
   stopped.output_running = false;
@@ -634,7 +638,7 @@ TEST_F(AudioEngineDeviceTest, FullDisableDuringDeviceChangeReleasesOnce) {
 }
 
 TEST_F(AudioEngineDeviceTest, FailedRebuildAtEndDoesNotRestoreTheInterruption) {
-  StartPlayoutOrSkip();
+  ASSERT_NO_FATAL_FAILURE(StartPlayoutOrSkip());
   if (IsSkipped()) return;
   FailEngineStartOnce();
   ASSERT_EQ(RecreateForDefaultDeviceChange(), kAudioEnginePlayoutStartError);
@@ -706,6 +710,5 @@ TEST_F(AudioEngineDeviceTest, FailedSwitchFromIdleDoesNotCommitNewDemand) {
   EXPECT_FALSE(State().output_enabled);
   EXPECT_EQ(State().render_mode, AudioEngineDevice::RenderMode::Device);
 }
-
 }  // namespace
 }  // namespace webrtc

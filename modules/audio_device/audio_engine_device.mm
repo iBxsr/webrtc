@@ -23,8 +23,9 @@
 #include <algorithm>
 #include <cmath>
 #include <ios>
-#include <sstream>
 #include <optional>
+#include <sstream>
+#include <utility>
 
 #include "api/array_view.h"
 #include "api/audio/audio_processing_options_resolver.h"
