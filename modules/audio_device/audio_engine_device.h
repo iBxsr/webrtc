@@ -484,6 +484,7 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   void* configuration_observer_ RTC_GUARDED_BY(thread_) = nullptr;
   std::optional<RouteFormatSnapshot> connected_route_snapshot_ RTC_GUARDED_BY(thread_);
   std::atomic<bool> config_change_pending_{false};
+  std::atomic<bool> route_change_pending_{false};
 
   std::function<int32_t(FaultPoint)> fault_injector_ RTC_GUARDED_BY(thread_);
 };

@@ -661,6 +661,62 @@ void AudioEngineDevice::OnInterruptionEnd(bool should_resume) {
 void AudioEngineDevice::OnValidRouteChange() {
   LOGI() << "OnValidRouteChange";
   RTC_DCHECK(thread_);
+
+  // Coalesce burst route-change notifications before hopping onto `thread_`.
+  if (route_change_pending_.exchange(true)) {
+    LOGV() << "OnValidRouteChange: coalesced pending route change";
+    return;
+  }
+
+  thread_->PostTask(SafeTask(safety_, [this] {
+    RTC_DCHECK_RUN_ON(thread_);
+    route_change_pending_.store(false);
+
+    if (engine_state_.render_mode != RenderMode::Device || engine_device_ == nil) {
+      LOGV() << "OnValidRouteChange: skipping without active device engine";
+      return;
+    }
+    if (!engine_state_.IsAnyEnabled() || engine_state_.is_interrupted || needs_rebuild_ ||
+        reset_pending_ || interruption_recovery_pending_) {
+      LOGV() << "OnValidRouteChange: skipping while inactive or recovery pending";
+      return;
+    }
+
+    const RouteFormatSnapshot current = QueryCurrentRouteFormatSnapshot();
+#if defined(WEBRTC_IOS)
+    if (current.output_port_type.empty() && current.input_port_type.empty()) {
+      LOGI() << "OnValidRouteChange: skipping transient empty iOS route";
+      return;
+    }
+#endif
+    if (connected_route_snapshot_.has_value() && *connected_route_snapshot_ == current) {
+      LOGI() << "OnValidRouteChange: route and format unchanged, skipping recreate";
+      return;
+    }
+
+    if (connected_route_snapshot_.has_value()) {
+      const RouteFormatSnapshot& prev = *connected_route_snapshot_;
+      LOGI() << "OnValidRouteChange: recreating engine due to route/format change"
+             << " sessionRate=" << prev.session_sample_rate << "->"
+             << current.session_sample_rate << " out=" << prev.output_sample_rate << "Hz/"
+             << prev.output_channel_count << "ch->" << current.output_sample_rate << "Hz/"
+             << current.output_channel_count << "ch in=" << prev.input_sample_rate << "Hz/"
+             << prev.input_channel_count << "ch->" << current.input_sample_rate << "Hz/"
+             << current.input_channel_count << "ch ports=" << prev.output_port_type << "/"
+             << prev.input_port_type << "->" << current.output_port_type << "/"
+             << current.input_port_type;
+    } else {
+      LOGI() << "OnValidRouteChange: recreating engine (no prior snapshot)";
+    }
+
+    const int32_t result = ModifyEngineState([](EngineState state) -> EngineState {
+      state.route_recreate_count++;
+      return state;
+    });
+    if (result != 0) {
+      LOGE() << "OnValidRouteChange: recreate failed, error: " << result;
+    }
+  }));
 }
 
 void AudioEngineDevice::OnCanPlayOrRecordChange(bool can_play_or_record) {
