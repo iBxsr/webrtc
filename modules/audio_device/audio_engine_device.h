@@ -233,6 +233,10 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
 
   int32_t SetObserver(AudioDeviceObserver* observer) override;
 
+  int32_t SetMediaServicesResetRecoveryPolicy(MediaServicesResetRecoveryPolicy policy) override;
+  MediaServicesResetRecoveryPolicy GetMediaServicesResetRecoveryPolicy() const override;
+  int32_t RecoverAudioEngine() override;
+
   int32_t SetManualRenderingMode(bool enable);
   int32_t ManualRenderingMode(bool* enabled);
 
@@ -303,6 +307,9 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   // that requests the committed state again, rebuilds from RebuildBaseline().
   EngineState engine_state_ RTC_GUARDED_BY(thread_);
   bool needs_rebuild_ RTC_GUARDED_BY(thread_) = false;
+  MediaServicesResetRecoveryPolicy media_services_reset_recovery_policy_
+      RTC_GUARDED_BY(thread_) = MediaServicesResetRecoveryPolicy::kAutomatic;
+  bool reset_pending_ RTC_GUARDED_BY(thread_) = false;
 
   int32_t ModifyEngineState(std::function<EngineState(EngineState)> state_transform,
                             bool allow_start_retry = true);

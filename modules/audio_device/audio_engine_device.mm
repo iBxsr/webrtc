@@ -644,6 +644,49 @@ void AudioEngineDevice::OnMediaServicesReset() {
     if (observer_ != nullptr) {
       observer_->OnAudioSessionMediaServicesReset();
     }
+    if (engine_state_.render_mode != RenderMode::Device) {
+      LOGI() << "OnMediaServicesReset: non-device mode, skipping rebuild";
+      return;
+    }
+
+    if (engine_device_ != nil) {
+      // Tear down the dead engine and buffers first so stale audio units
+      // cannot linger across the reset.
+      LOGI() << "OnMediaServicesReset: tearing down dead engine (enabled="
+             << engine_state_.IsAnyEnabled() << ", running=" << engine_state_.IsAnyRunning()
+             << ", interrupted=" << engine_state_.is_interrupted << ")";
+      TearDownAfterFailedTransition(/*observer_enabled=*/engine_state_.IsAnyEnabled(),
+                                    /*notify_stopped=*/engine_state_.IsAnyRunning() &&
+                                        !engine_state_.is_interrupted);
+    }
+
+    if (!engine_state_.HasPendingDemand()) {
+      LOGI() << "OnMediaServicesReset: no pending demand, clearing rebuild state";
+      needs_rebuild_ = false;
+      reset_pending_ = false;
+      return;
+    }
+
+    needs_rebuild_ = true;
+    if (media_services_reset_recovery_policy_ == MediaServicesResetRecoveryPolicy::kManual) {
+      LOGI() << "OnMediaServicesReset: manual recovery policy, deferring rebuild";
+      reset_pending_ = true;
+      return;
+    }
+
+    reset_pending_ = false;
+    if (engine_state_.is_interrupted) {
+      LOGI() << "OnMediaServicesReset: interrupted, deferring automatic rebuild";
+      return;
+    }
+
+    // Attempt a single-shot rebuild without blocking on start retry sleeps.
+    LOGI() << "OnMediaServicesReset: attempting automatic single-shot rebuild";
+    const int32_t result = ModifyEngineState([](EngineState state) -> EngineState { return state; },
+                                             /*allow_start_retry=*/false);
+    if (result != 0) {
+      LOGW() << "OnMediaServicesReset: automatic rebuild failed, error: " << result;
+    }
   }));
 }
 
@@ -1332,6 +1375,60 @@ int32_t AudioEngineDevice::SetObserver(AudioDeviceObserver* observer) {
   return 0;
 }
 
+int32_t AudioEngineDevice::SetMediaServicesResetRecoveryPolicy(
+    MediaServicesResetRecoveryPolicy policy) {
+  LOGI() << "SetMediaServicesResetRecoveryPolicy: " << static_cast<int>(policy);
+  RTC_DCHECK_RUN_ON(thread_);
+
+  media_services_reset_recovery_policy_ = policy;
+  return 0;
+}
+
+AudioDeviceModule::MediaServicesResetRecoveryPolicy
+AudioEngineDevice::GetMediaServicesResetRecoveryPolicy() const {
+  RTC_DCHECK_RUN_ON(thread_);
+  return media_services_reset_recovery_policy_;
+}
+
+int32_t AudioEngineDevice::RecoverAudioEngine() {
+  RTC_DCHECK_RUN_ON(thread_);
+  LOGI() << "RecoverAudioEngine (reset_pending=" << reset_pending_
+         << ", needs_rebuild=" << needs_rebuild_
+         << ", has_demand=" << engine_state_.HasPendingDemand() << ")";
+
+  const bool was_reset_pending = reset_pending_;
+  reset_pending_ = false;
+
+  if (!engine_state_.HasPendingDemand()) {
+    LOGV() << "RecoverAudioEngine: no pending demand";
+    needs_rebuild_ = false;
+    return 0;
+  }
+
+  if (!needs_rebuild_) {
+    LOGV() << "RecoverAudioEngine: no rebuild needed";
+    return 0;
+  }
+
+  // Use single-attempt engine start when recovering from a media-services reset
+  // so a still-inactive session fails fast instead of blocking the worker thread.
+  const bool allow_start_retry = !was_reset_pending;
+  const int32_t result = ModifyEngineState(
+      [](EngineState state) -> EngineState { return state; }, allow_start_retry);
+  if (result != 0 && was_reset_pending &&
+      media_services_reset_recovery_policy_ == MediaServicesResetRecoveryPolicy::kManual &&
+      engine_state_.HasPendingDemand()) {
+    reset_pending_ = true;
+  }
+  if (result == 0) {
+    LOGI() << "RecoverAudioEngine: succeeded";
+  } else {
+    LOGW() << "RecoverAudioEngine: failed, error=" << result
+           << ", reset_pending=" << reset_pending_;
+  }
+  return result;
+}
+
 // ----------------------------------------------------------------------------------------------------
 // Unique methods to AudioEngineDevice
 
@@ -1812,7 +1909,7 @@ int32_t AudioEngineDevice::ModifyEngineState(
     return -1;
   }
 
-  const bool defer_rebuild = needs_rebuild_ && new_state.is_interrupted;
+  const bool defer_rebuild = needs_rebuild_ && (new_state.is_interrupted || reset_pending_);
   const EngineStateUpdate state = {
       needs_rebuild_ && !defer_rebuild ? audio_engine::RebuildBaseline(old_state) : old_state,
       new_state};
@@ -1831,9 +1928,12 @@ int32_t AudioEngineDevice::ModifyEngineState(
   if (state.NeedsMicrophonePermission() && !IsMicrophonePermissionAuthorized()) {
     return_result = kAudioEngineErrorInsufficientDevicePermission;
   } else if (defer_rebuild) {
-    // Keep the latest demand until interruption end. A full stop cancels it.
+    // Keep the latest demand until interruption end or RecoverAudioEngine. A full stop cancels it.
     engine_state_ = new_state;
     needs_rebuild_ = new_state.HasPendingDemand();
+    if (!needs_rebuild_) {
+      reset_pending_ = false;
+    }
     return 0;
   } else if (state.prev.render_mode == state.next.render_mode) {
     return_result = apply(state);
@@ -1882,6 +1982,7 @@ int32_t AudioEngineDevice::ModifyEngineState(
     // Update engine state if no error
     engine_state_ = new_state;
     needs_rebuild_ = false;
+    reset_pending_ = false;
   } else if (needs_rebuild) {
     // The failure came after a step that stopped or released something, so
     // the previous state cannot be restored. The engine was torn down to a
