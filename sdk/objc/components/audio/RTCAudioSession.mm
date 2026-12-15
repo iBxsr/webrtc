@@ -60,6 +60,7 @@ enum class ActivationState { kInactive, kActive, kUnconfirmed };
   // Only system events and external reports invalidate an in-flight result.
   // Check the generation, count and cached state together under @synchronized.
   uint64_t _activationGeneration;
+  BOOL _needsUnusedRelease;
   BOOL _useManualAudio;
   BOOL _isAudioEnabled;
   BOOL _canPlayOrRecord;
@@ -183,6 +184,7 @@ enum class ActivationState { kInactive, kActive, kUnconfirmed };
   [self updateActiveState:^{
     ++self->_activationGeneration;
     self->_activationCount += delta;
+    self->_needsUnusedRelease = NO;
     self->_activationState =
         active ? ActivationState::kActive : ActivationState::kInactive;
   }];
@@ -405,8 +407,10 @@ enum class ActivationState { kInactive, kActive, kUnconfirmed };
     // event or delegate can observe the departing owner.
     if (!active) {
       [self decrementActivationCount];
+      _needsUnusedRelease = NO;
     } else if (!shouldSetActive) {
       [self incrementActivationCount];
+      _needsUnusedRelease = NO;
     }
   }
   if (!active && count == 0) {
@@ -877,7 +881,10 @@ enum class ActivationState { kInactive, kActive, kUnconfirmed };
 
   __block BOOL unused = NO;
   [self updateActiveState:^{
-    if (acquire) [self incrementActivationCount];
+    if (acquire) {
+      [self incrementActivationCount];
+      self->_needsUnusedRelease = NO;
+    }
     // External decisions supersede the result. Local releases still need
     // a matching system deactivation, even after a release and reacquire.
     if (generation != self->_activationGeneration) {
@@ -887,6 +894,7 @@ enum class ActivationState { kInactive, kActive, kUnconfirmed };
       return;
     }
     unused = !acquire && self->_activationCount.load() <= 0;
+    if (unused) self->_needsUnusedRelease = YES;
     self->_activationState =
         unused ? ActivationState::kInactive : ActivationState::kActive;
   }];
@@ -931,10 +939,12 @@ enum class ActivationState { kInactive, kActive, kUnconfirmed };
 - (void)releaseUnusedActivation:(uint64_t)generation {
   void (^release)(void) = ^{
     @synchronized(self) {
-      if (generation != self->_activationGeneration ||
+      if (!self->_needsUnusedRelease ||
+          generation != self->_activationGeneration ||
           self->_activationCount.load() > 0) {
         return;
       }
+      self->_needsUnusedRelease = NO;
     }
     NSError *error = nil;
     if (![self deactivateForGeneration:generation error:&error]) {

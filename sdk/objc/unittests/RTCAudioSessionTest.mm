@@ -839,6 +839,36 @@ static NSNotification *InterruptionNotification(AVAudioSessionInterruptionType t
   XCTAssertEqual(_avSession.deactivationAttempts, 1u);
 }
 
+- (void)testAsyncCleanupSkippedAfterExplicitReacquireAndRelease {
+  RTC_OBJC_TYPE(RTCAudioSession) *session = _session;
+  _avSession.activate = ^BOOL {
+    [session setActive:NO error:nil];
+    return YES;
+  };
+  [session lockForConfiguration];
+  [self resetMediaServices];
+  _avSession.activate = nil;
+  // A new explicit activation and release before unlock supersede the queued cleanup.
+  XCTAssertTrue([session setActive:YES error:nil]);
+  XCTAssertTrue([session setActive:NO error:nil]);
+  XCTAssertEqual(_avSession.deactivationAttempts, 1u);
+  [session unlockForConfiguration];
+
+  XCTestExpectation *settled = [self expectationWithDescription:@"settled"];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
+                 dispatch_get_main_queue(),
+                 ^{
+                   [session lockForConfiguration];
+                   [session unlockForConfiguration];
+                   [settled fulfill];
+                 });
+  [self waitForExpectationsWithTimeout:3 handler:nil];
+  XCTAssertEqual(_avSession.deactivationAttempts, 1u);
+  XCTAssertEqual(_session.activationCount, 0);
+  XCTAssertFalse(_session.isActive);
+  XCTAssertFalse(_avSession.active);
+}
+
 - (void)testNonFinalReleaseDuringResetKeepsRemainingActivation {
   XCTAssertTrue([self setActive:YES]);
   [self releaseDuringResetWithResult:YES];
