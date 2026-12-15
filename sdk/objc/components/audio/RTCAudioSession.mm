@@ -871,6 +871,9 @@ enum class ActivationState { kInactive, kActive, kUnconfirmed };
     }
   }
   if (![session setActive:YES withOptions:0 error:outError]) return NO;
+  if (!acquire) {
+    RTCLog(@"Did set session active to 1");
+  }
 
   __block BOOL unused = NO;
   [self updateActiveState:^{
@@ -953,19 +956,27 @@ enum class ActivationState { kInactive, kActive, kUnconfirmed };
 }
 
 - (void)updateAudioSessionAfterEvent {
+  // With no activation through this class, the app manages the audio
+  // session's activation itself. Deactivating here would interrupt its audio,
+  // tell other apps to resume, and stop a running audio engine before the
+  // delegates hear of the event. At an interruption end and after a media
+  // services reset the system has already deactivated the session, so there
+  // is nothing to undo either. The count is read once because another thread
+  // can change it, and an unbalanced deactivation can take it below 0.
   uint64_t generation;
-  BOOL shouldActivate;
+  int activationCount;
   @synchronized(self) {
     generation = _activationGeneration;
-    shouldActivate = _activationCount.load() > 0;
+    activationCount = _activationCount.load();
+  }
+  if (activationCount <= 0) {
+    RTCLog(@"Leaving the session activation to the app, activation count is %d",
+           activationCount);
+    return;
   }
   NSError *error = nil;
-  BOOL success = shouldActivate ?
-      [self activateForGeneration:generation acquire:NO error:&error] :
-      [self deactivateForGeneration:generation error:&error];
-  if (!success) {
-    RTCLogError(@"Failed to set session active to %d. Error:%@",
-                shouldActivate,
+  if (![self activateForGeneration:generation acquire:NO error:&error]) {
+    RTCLogError(@"Failed to set session active to 1. Error:%@",
                 error.localizedDescription);
   }
 }
