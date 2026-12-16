@@ -33,7 +33,11 @@ RTC_OBJC_EXPORT
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
 
-/** Returns nil if either stage isn't one of this framework's transformers. */
+/**
+ * Returns nil if either stage isn't one of this framework's transformers, or
+ * if a transformer would appear in the chain more than once, at any depth. A
+ * transformer has one output, so a second appearance would loop frames.
+ */
 - (nullable instancetype)
     initWithFirst:(id<RTC_OBJC_TYPE(RTCFrameTransformer)>)first
            second:(id<RTC_OBJC_TYPE(RTCFrameTransformer)>)second

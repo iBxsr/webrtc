@@ -117,6 +117,19 @@ bool IsOnlyReferencedByItsCryptor(RTC_OBJC_TYPE(RTCFrameCryptor) * cryptor) {
       uncryptedMagicBytes:nil];
 }
 
+- (RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *)makeSendTransformer {
+  return [[RTC_OBJC_TYPE(RTCFrameMetadataTransformer) alloc]
+      initWithDirection:RTC_OBJC_TYPE(
+                            RTCFrameMetadataTransformerDirectionSend)];
+}
+
+- (nullable RTC_OBJC_TYPE(RTCFrameTransformerChain) *)
+    chainOf:(id<RTC_OBJC_TYPE(RTCFrameTransformer)>)first
+       then:(id<RTC_OBJC_TYPE(RTCFrameTransformer)>)second {
+  return [[RTC_OBJC_TYPE(RTCFrameTransformerChain) alloc] initWithFirst:first
+                                                                 second:second];
+}
+
 #pragma mark - RTCVideoFrame
 
 - (void)testFrameWithMetadataCopiesEveryField {
@@ -172,26 +185,36 @@ bool IsOnlyReferencedByItsCryptor(RTC_OBJC_TYPE(RTCFrameCryptor) * cryptor) {
                   RTC_OBJC_TYPE(RTCFrameMetadataTransformerDirectionReceive)]]);
 }
 
-- (void)testChainRejectsAForeignStageAndNests {
-  RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *transformer =
-      [[RTC_OBJC_TYPE(RTCFrameMetadataTransformer) alloc]
-          initWithDirection:RTC_OBJC_TYPE(
-                                RTCFrameMetadataTransformerDirectionSend)];
-  XCTAssertNil([[RTC_OBJC_TYPE(RTCFrameTransformerChain) alloc]
-      initWithFirst:transformer
-             second:[[RTCFrameMetadataTestsForeignTransformer alloc] init]]);
+- (void)testChainRejectsAForeignStage {
+  XCTAssertNil([self
+      chainOf:[self makeSendTransformer]
+         then:[[RTCFrameMetadataTestsForeignTransformer alloc] init]]);
+}
 
-  RTC_OBJC_TYPE(RTCFrameTransformerChain) *chain =
-      [[RTC_OBJC_TYPE(RTCFrameTransformerChain) alloc]
-          initWithFirst:transformer
-                 second:transformer];
-  XCTAssertNotNil(chain);
+- (void)testChainNestsDistinctStages {
   RTC_OBJC_TYPE(RTCFrameTransformerChain) *nested =
-      [[RTC_OBJC_TYPE(RTCFrameTransformerChain) alloc]
-          initWithFirst:chain
-                 second:transformer];
+      [self chainOf:[self chainOf:[self makeSendTransformer]
+                             then:[self makeSendTransformer]]
+               then:[self makeSendTransformer]];
   XCTAssertNotNil(nested);
   XCTAssertTrue([_videoTransceiver.sender setFrameTransformer:nested]);
+}
+
+// A transformer has one output, so one that appears twice would loop frames.
+- (void)testChainRejectsATransformerThatAppearsTwice {
+  RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *a = [self makeSendTransformer];
+  RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *b = [self makeSendTransformer];
+  RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *c = [self makeSendTransformer];
+  RTC_OBJC_TYPE(RTCFrameTransformerChain) *ab = [self chainOf:a then:b];
+  RTC_OBJC_TYPE(RTCFrameTransformerChain) *bc = [self chainOf:b then:c];
+  XCTAssertNotNil(ab);
+  XCTAssertNotNil(bc);
+
+  XCTAssertNil([self chainOf:a then:a]);
+  XCTAssertNil([self chainOf:a then:ab]);
+  XCTAssertNil([self chainOf:ab then:a]);
+  XCTAssertNil([self chainOf:ab then:bc]);
+  XCTAssertNil([self chainOf:ab then:ab]);
 }
 
 - (void)testVideoSourceLinksOnlySendTransformers {
