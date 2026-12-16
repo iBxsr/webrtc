@@ -29,6 +29,7 @@
 #import "api/peerconnection/RTCRtpSender.h"
 #import "api/peerconnection/RTCRtpTransceiver.h"
 #import "api/peerconnection/RTCVideoSource.h"
+#import "api/peerconnection/RTCVideoTrack.h"
 #import "api/video_frame_buffer/RTCNativeI420Buffer.h"
 #import "base/RTCFrameMetadata.h"
 #import "base/RTCVideoFrame.h"
@@ -209,6 +210,31 @@ bool IsOnlyReferencedByItsCryptor(RTC_OBJC_TYPE(RTCFrameCryptor) * cryptor) {
   [source removeFrameMetadataTransformer:send];
   // Removing one that isn't linked does nothing.
   [source removeFrameMetadataTransformer:receive];
+
+  RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *none = nil;
+  XCTAssertFalse([source addFrameMetadataTransformer:none]);
+  [source removeFrameMetadataTransformer:none];
+}
+
+- (void)testVideoSourceRejectsSourcesItDidNotMake {
+  RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *send =
+      [[RTC_OBJC_TYPE(RTCFrameMetadataTransformer) alloc]
+          initWithDirection:RTC_OBJC_TYPE(
+                                RTCFrameMetadataTransformerDirectionSend)];
+  _videoTransceiver.sender.track =
+      [_factory videoTrackWithSource:[_factory videoSource] trackId:@"video"];
+
+  // Each of these wraps a source that isn't an ObjCVideoTrackSource.
+  RTC_OBJC_TYPE(RTCVideoSource) *senderSource =
+      ((RTC_OBJC_TYPE(RTCVideoTrack) *)_videoTransceiver.sender.track).source;
+  RTC_OBJC_TYPE(RTCVideoSource) *remoteSource =
+      ((RTC_OBJC_TYPE(RTCVideoTrack) *)_videoTransceiver.receiver.track).source;
+  XCTAssertNotNil(senderSource);
+  XCTAssertNotNil(remoteSource);
+  XCTAssertFalse([senderSource addFrameMetadataTransformer:send]);
+  XCTAssertFalse([remoteSource addFrameMetadataTransformer:send]);
+  [senderSource removeFrameMetadataTransformer:send];
+  [remoteSource removeFrameMetadataTransformer:send];
 }
 
 #pragma mark - Cryptors that don't install

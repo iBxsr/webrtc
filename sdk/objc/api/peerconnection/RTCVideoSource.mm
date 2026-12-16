@@ -29,6 +29,9 @@ static webrtc::ObjCVideoTrackSource *getObjCVideoSource(
 // info.
 @implementation RTC_OBJC_TYPE (RTCVideoSource) {
   webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> _nativeVideoSource;
+  // Whether _nativeVideoSource is a proxy of an ObjCVideoTrackSource. Sources
+  // wrapped from a track (a remote track, or a sender's track) aren't.
+  BOOL _isObjCVideoSource;
 }
 
 - (instancetype)
@@ -59,10 +62,14 @@ static webrtc::ObjCVideoTrackSource *getObjCVideoSource(
          workerThread:(webrtc::Thread *)workerThread
     nativeVideoSource:(webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface>)
                           nativeVideoSource {
-  return [self
+  self = [self
         initWithFactory:factory
       nativeVideoSource:webrtc::VideoTrackSourceProxy::Create(
                             signalingThread, workerThread, nativeVideoSource)];
+  if (self) {
+    _isObjCVideoSource = YES;
+  }
+  return self;
 }
 
 - (NSString *)description {
@@ -83,7 +90,8 @@ static webrtc::ObjCVideoTrackSource *getObjCVideoSource(
 }
 
 - (BOOL)addFrameMetadataTransformer:(RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *)transformer {
-  if (transformer.direction != RTC_OBJC_TYPE(RTCFrameMetadataTransformerDirectionSend)) {
+  if (!_isObjCVideoSource || transformer == nil ||
+      transformer.direction != RTC_OBJC_TYPE(RTCFrameMetadataTransformerDirectionSend)) {
     return NO;
   }
   getObjCVideoSource(_nativeVideoSource)
@@ -92,6 +100,9 @@ static webrtc::ObjCVideoTrackSource *getObjCVideoSource(
 }
 
 - (void)removeFrameMetadataTransformer:(RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *)transformer {
+  if (!_isObjCVideoSource || transformer == nil) {
+    return;
+  }
   getObjCVideoSource(_nativeVideoSource)
       ->RemoveFrameMetadataTransformer(transformer.nativeFrameMetadataTransformer);
 }

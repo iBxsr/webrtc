@@ -36,7 +36,9 @@ RTC_OBJC_EXPORT
 /**
  * Links a send transformer to this source, so that it writes the metadata of
  * frames from this source. A source can have more than one, one for each
- * sender using it. Returns NO, and links nothing, for a receive transformer.
+ * sender using it. Returns NO, and links nothing, for a receive transformer
+ * or for a source not made by RTCPeerConnectionFactory, such as a remote
+ * track's source or the source of a track read back from a sender.
  */
 - (BOOL)addFrameMetadataTransformer:(RTC_OBJC_TYPE(RTCFrameMetadataTransformer) *)transformer
     NS_SWIFT_NAME(addFrameMetadataTransformer(_:));
