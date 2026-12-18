@@ -108,6 +108,7 @@ int32_t AudioRecordJni::Terminate() {
   RTC_LOG(LS_INFO) << "Terminate";
   RTC_DCHECK(thread_checker_.IsCurrent());
   StopRecording();
+  env_ = nullptr;
   thread_checker_.Detach();
   return 0;
 }
@@ -186,18 +187,21 @@ int32_t AudioRecordJni::StopRecording() {
         << "HISTOGRAM(WebRTC.Audio.SourceMatchesRecordingSession): "
         << session_was_ok;
   }
-  if (!Java_WebRtcAudioRecord_stopRecording(env_, j_audio_record_)) {
-    RTC_LOG(LS_ERROR) << "StopRecording failed";
-    return -1;
-  }
-  // If we don't detach here, we will hit a RTC_DCHECK in OnDataIsRecorded()
-  // next time StartRecording() is called since it will create a new Java
-  // thread.
+  const bool stopped =
+      Java_WebRtcAudioRecord_stopRecording(env_, j_audio_record_);
+  // Java always closes the native delivery gate and clears its init/start
+  // flags before returning, even on drain timeout. Clear C++ recording state
+  // unconditionally so Recording() cannot stay stuck true across restarts or
+  // re-enter JNI with a stale env_ from ~AudioRecordJni().
   thread_checker_java_.Detach();
   initialized_ = false;
   recording_ = false;
   direct_buffer_address_.store(nullptr, std::memory_order_release);
   frames_per_buffer_.store(0, std::memory_order_release);
+  if (!stopped) {
+    RTC_LOG(LS_ERROR) << "StopRecording failed";
+    return -1;
+  }
   return 0;
 }
 
