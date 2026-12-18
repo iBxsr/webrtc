@@ -102,6 +102,8 @@ class WebRtcAudioRecord {
   private volatile @Nullable AudioRecord audioRecord;
 
   private final Object audioThreadStateLock = new Object();
+  // Serializes nativeDataIsRecorded() against native startRecording() and stopRecording().
+  // Lock order: nativeReportLock -> audioRecordStateLock -> audioThreadStateLock.
   private final Object nativeReportLock = new Object();
   private @Nullable AudioRecordThread audioThread;
   private @Nullable AudioDeviceInfo preferredDevice;
@@ -548,6 +550,7 @@ class WebRtcAudioRecord {
       // Handle required steps for native libwebrtc.
       final int framesPerBuffer = getFramesPerBuffer(sampleRate);
       if (byteBuffer == null) {
+        nativeCalledInitRecording.set(false);
         throw new IllegalStateException("initRecording: byteBuffer is null!");
       }
       nativeCacheDirectBufferAddress(nativeAudioRecord, byteBuffer);
