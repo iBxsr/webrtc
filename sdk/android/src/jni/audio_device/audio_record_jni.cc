@@ -298,16 +298,16 @@ void AudioRecordJni::DataIsRecorded(JNIEnv* env,
                                     int length,
                                     int64_t capture_timestamp_ns) {
   RTC_DCHECK(thread_checker_java_.IsCurrent());
-  if (!audio_device_buffer_) {
-    RTC_LOG(LS_ERROR) << "AttachAudioBuffer has not been called";
-    return;
-  }
   void* direct_buffer_address =
       direct_buffer_address_.load(std::memory_order_acquire);
   const size_t frames_per_buffer =
       frames_per_buffer_.load(std::memory_order_acquire);
   if (!direct_buffer_address || frames_per_buffer == 0) {
     RTC_LOG(LS_WARNING) << "DataIsRecorded called without an active buffer";
+    return;
+  }
+  if (!audio_device_buffer_) {
+    RTC_LOG(LS_ERROR) << "AttachAudioBuffer has not been called";
     return;
   }
   audio_device_buffer_->SetRecordedBuffer(
