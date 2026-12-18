@@ -372,8 +372,9 @@ class WebRtcAudioRecord {
     }
   }
 
-  // Leaf monitor guarding native data delivery. Declared static so it cannot
-  // nest with audioRecordStateLock/audioThreadStateLock or invoke JNI.
+  // Leaf monitor guarding native data delivery. Declared static so it has no
+  // reference to outer locks or JNI. Control methods (open/closeAndDrain/
+  // awaitDrained) are serialized by the native audio thread contract.
   private static final class NativeReportGate {
     static final long NO_SESSION = 0L;
 
@@ -614,7 +615,18 @@ class WebRtcAudioRecord {
         reportWebRtcAudioRecordInitError("InitRecording called twice without StopRecording.");
         return -1;
       }
-  
+    }
+    // Wait for any earlier timed-out callback to unwind before reallocating or
+    // recaching the direct buffer.
+    if (!nativeReportGate.awaitDrained(nativeReportDrainTimeoutMs)) {
+      Logging.e(TAG, "Cannot initRecording while previous nativeDataIsRecorded is in flight");
+      synchronized (audioRecordStateLock) {
+        nativeCalledInitRecording.set(false);
+      }
+      return -1;
+    }
+
+    synchronized (audioRecordStateLock) {
       if (audioRecord == null) {
         final int framesPerBuffer = initRecordingImpl(sampleRate, channels, true);
         if (framesPerBuffer < 0) {
