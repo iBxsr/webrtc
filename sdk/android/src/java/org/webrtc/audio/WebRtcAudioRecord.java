@@ -102,12 +102,7 @@ class WebRtcAudioRecord {
   private volatile @Nullable AudioRecord audioRecord;
 
   private final Object audioThreadStateLock = new Object();
-  // Leaf monitor guarding native delivery state. Never held across JNI or
-  // nested with audioRecordStateLock/audioThreadStateLock.
-  private final Object nativeReportLock = new Object();
-  private boolean nativeReportingActive;
-  private int nativeReportsInFlight;
-  private long nativeReportGeneration;
+  private final NativeReportGate nativeReportGate = new NativeReportGate();
   private volatile long nativeReportDrainTimeoutMs = AUDIO_RECORD_THREAD_JOIN_TIMEOUT_MS;
   private volatile @Nullable NativeDataCallback nativeDataCallbackForTesting;
   private volatile @Nullable Thread.UncaughtExceptionHandler
@@ -263,9 +258,9 @@ class WebRtcAudioRecord {
         
         activeRecord = audioRecord;
 
-        // Snapshot before read()/onBuffer() so frames captured before native
-        // startRecording() or stopRecording() cannot enter a different session.
-        final long reportGeneration = snapshotNativeReportGeneration();
+        // Snapshot the active native session before read()/onBuffer() so frames
+        // captured before startRecording() or stopRecording() cannot cross sessions.
+        final long reportSession = nativeReportGate.snapshotSession();
 
         int bytesRead = 0;
         if (audioRecord != null) {
@@ -311,12 +306,13 @@ class WebRtcAudioRecord {
           bytesRead = byteBuffer.capacity();
         }
 
-        // Enter the native delivery gate without holding nativeReportLock across JNI.
-        if (keepAlive && enterNativeReport(reportGeneration)) {
+        // Enter the native delivery gate without holding its monitor across JNI.
+        if (keepAlive && reportSession != NativeReportGate.NO_SESSION
+            && nativeReportGate.tryEnter(reportSession)) {
           try {
             deliverNativeData(bytesRead, captureTimeNs);
           } finally {
-            exitNativeReport();
+            nativeReportGate.exit();
           }
         }
         if (audioSamplesReadyCallback != null) {
@@ -373,6 +369,76 @@ class WebRtcAudioRecord {
         return orphanedRecord.getAndSet(null);
       }
       return null;
+    }
+  }
+
+  // Leaf monitor guarding native data delivery. Declared static so it cannot
+  // nest with audioRecordStateLock/audioThreadStateLock or invoke JNI.
+  private static final class NativeReportGate {
+    static final long NO_SESSION = 0L;
+
+    private boolean active;
+    private int inFlight;
+    private long sessionId;
+
+    synchronized long snapshotSession() {
+      return active ? sessionId : NO_SESSION;
+    }
+
+    synchronized boolean tryEnter(long expectedSession) {
+      if (!active || expectedSession == NO_SESSION || expectedSession != sessionId) {
+        return false;
+      }
+      inFlight++;
+      return true;
+    }
+
+    synchronized void exit() {
+      inFlight--;
+      if (inFlight == 0) {
+        notifyAll();
+      }
+    }
+
+    synchronized void open() {
+      sessionId++;
+      active = true;
+    }
+
+    synchronized boolean awaitDrained(long timeoutMs) {
+      return awaitDrainedLocked(timeoutMs);
+    }
+
+    synchronized boolean closeAndDrain(long timeoutMs) {
+      active = false;
+      return awaitDrainedLocked(timeoutMs);
+    }
+
+    // Waits uninterruptibly up to timeoutMs for in-flight deliveries to exit,
+    // restoring the thread interrupt status before returning.
+    private boolean awaitDrainedLocked(long timeoutMs) {
+      boolean interrupted = false;
+      long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+      try {
+        while (inFlight > 0) {
+          long remainingNs = deadlineNs - System.nanoTime();
+          if (remainingNs <= 0) {
+            return false;
+          }
+          long waitMs = remainingNs / 1_000_000L;
+          int waitNanos = (int) (remainingNs % 1_000_000L);
+          try {
+            wait(waitMs, waitNanos);
+          } catch (InterruptedException e) {
+            interrupted = true;
+          }
+        }
+        return true;
+      } finally {
+        if (interrupted) {
+          Thread.currentThread().interrupt();
+        }
+      }
     }
   }
 
@@ -731,11 +797,12 @@ class WebRtcAudioRecord {
       }
     }
     // Wait for any earlier timed-out callback to unwind before opening a new session.
-    if (!awaitNativeReportsDrained(nativeReportDrainTimeoutMs)) {
+    if (!nativeReportGate.awaitDrained(nativeReportDrainTimeoutMs)) {
       Logging.e(TAG, "Cannot startRecording while previous nativeDataIsRecorded is in flight");
       synchronized (audioRecordStateLock) {
         nativeCalledStartRecording.set(false);
       }
+      // Release the reader if the client stopped while nativeCalledStartRecording was set.
       stopRecordingIfNeededImpl();
       return false;
     }
@@ -745,7 +812,7 @@ class WebRtcAudioRecord {
         return false;
       }
     }
-    openNativeReporting();
+    nativeReportGate.open();
     return true;
   }
 
@@ -807,113 +874,10 @@ class WebRtcAudioRecord {
     return stopRecordingIfNeededImpl();
   }
 
-  private long snapshotNativeReportGeneration() {
-    synchronized (nativeReportLock) {
-      return nativeReportGeneration;
-    }
-  }
-
-  private boolean enterNativeReport(long expectedGeneration) {
-    synchronized (nativeReportLock) {
-      if (!nativeReportingActive || expectedGeneration != nativeReportGeneration) {
-        return false;
-      }
-      nativeReportsInFlight++;
-      return true;
-    }
-  }
-
-  private void exitNativeReport() {
-    synchronized (nativeReportLock) {
-      nativeReportsInFlight--;
-      if (nativeReportsInFlight == 0) {
-        nativeReportLock.notifyAll();
-      }
-    }
-  }
-
-  private void openNativeReporting() {
-    synchronized (nativeReportLock) {
-      nativeReportGeneration++;
-      nativeReportingActive = true;
-    }
-  }
-
-  private boolean awaitNativeReportsDrained(long timeoutMs) {
-    synchronized (nativeReportLock) {
-      return awaitNativeReportsDrainedLocked(timeoutMs);
-    }
-  }
-
-  // Must be called while holding nativeReportLock. Waits uninterruptibly up to
-  // timeoutMs and restores the thread interrupt status before returning.
-  private boolean awaitNativeReportsDrainedLocked(long timeoutMs) {
-    boolean interrupted = false;
-    long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-    try {
-      while (nativeReportsInFlight > 0) {
-        long remainingNs = deadlineNs - System.nanoTime();
-        if (remainingNs <= 0) {
-          return false;
-        }
-        long waitMs = remainingNs / 1_000_000L;
-        int waitNanos = (int) (remainingNs % 1_000_000L);
-        try {
-          nativeReportLock.wait(waitMs, waitNanos);
-        } catch (InterruptedException e) {
-          interrupted = true;
-        }
-      }
-      return true;
-    } finally {
-      if (interrupted) {
-        Thread.currentThread().interrupt();
-      }
-    }
-  }
-
-  // Closes the native delivery gate, advances the session generation so frames
-  // read before this stop cannot enter a later start, and drains uninterruptibly
-  // up to timeoutMs for any in-flight nativeDataIsRecorded() call to finish.
-  private boolean closeNativeReportingAndDrain(long timeoutMs) {
-    synchronized (nativeReportLock) {
-      nativeReportingActive = false;
-      nativeReportGeneration++;
-      return awaitNativeReportsDrainedLocked(timeoutMs);
-    }
-  }
-
-  // Package-private test hook. Production calls forward directly to JNI.
-  interface NativeDataCallback {
-    void onData(long nativeAudioRecordJni, int bytes, long captureTimestampNs);
-  }
-
-  void setNativeDataCallbackForTesting(@Nullable NativeDataCallback callback) {
-    this.nativeDataCallbackForTesting = callback;
-  }
-
-  void setNativeReportDrainTimeoutMsForTesting(long timeoutMs) {
-    this.nativeReportDrainTimeoutMs = timeoutMs;
-  }
-
-  void setAudioThreadUncaughtExceptionHandlerForTesting(
-      @Nullable Thread.UncaughtExceptionHandler handler) {
-    this.audioThreadUncaughtExceptionHandlerForTesting = handler;
-  }
-
-  private void deliverNativeData(int bytes, long captureTimestampNs) {
-    NativeDataCallback callback = nativeDataCallbackForTesting;
-    if (callback != null) {
-      callback.onData(nativeAudioRecord, bytes, captureTimestampNs);
-      return;
-    }
-    nativeDataIsRecorded(nativeAudioRecord, bytes, captureTimestampNs);
-  }
-
   @CalledByNative
   private boolean stopRecording() {
     Logging.d(TAG, "stopRecording");
-    boolean drained = closeNativeReportingAndDrain(nativeReportDrainTimeoutMs);
+    boolean drained = nativeReportGate.closeAndDrain(nativeReportDrainTimeoutMs);
     if (!drained) {
       Logging.e(TAG, "Timed out waiting for in-flight nativeDataIsRecorded to finish");
       WebRtcAudioUtils.logAudioState(TAG, context, audioManager);
@@ -999,6 +963,33 @@ class WebRtcAudioRecord {
       stoppingRecord.release();
     }
     return true;
+  }
+
+  // Package-private test hook. Production calls forward directly to JNI.
+  interface NativeDataCallback {
+    void onData(long nativeAudioRecordJni, int bytes, long captureTimestampNs);
+  }
+
+  void setNativeDataCallbackForTesting(@Nullable NativeDataCallback callback) {
+    this.nativeDataCallbackForTesting = callback;
+  }
+
+  void setNativeReportDrainTimeoutMsForTesting(long timeoutMs) {
+    this.nativeReportDrainTimeoutMs = timeoutMs;
+  }
+
+  void setAudioThreadUncaughtExceptionHandlerForTesting(
+      @Nullable Thread.UncaughtExceptionHandler handler) {
+    this.audioThreadUncaughtExceptionHandlerForTesting = handler;
+  }
+
+  private void deliverNativeData(int bytes, long captureTimestampNs) {
+    NativeDataCallback callback = nativeDataCallbackForTesting;
+    if (callback != null) {
+      callback.onData(nativeAudioRecord, bytes, captureTimestampNs);
+      return;
+    }
+    nativeDataIsRecorded(nativeAudioRecord, bytes, captureTimestampNs);
   }
 
   @TargetApi(Build.VERSION_CODES.M)
