@@ -139,6 +139,9 @@ int32_t AudioRecordJni::InitRecording() {
   RTC_CHECK_EQ(direct_buffer_capacity_in_bytes_, frames * bytes_per_frame);
   RTC_CHECK_EQ(frames, audio_parameters_.frames_per_10ms_buffer());
   RTC_CHECK_EQ(frames, frames_per_buffer_.load(std::memory_order_relaxed));
+  // Detach after Java has drained any prior timed-out delivery so a delayed
+  // callback that reattached thread_checker_java_ cannot fail the next reader.
+  thread_checker_java_.Detach();
   initialized_ = true;
   return 0;
 }
