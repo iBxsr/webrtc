@@ -36,6 +36,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.junit.After;
@@ -46,14 +47,15 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 
 /**
- * Tests for the WebRtcAudioRecord nativeDataIsRecorded delivery gate, bounded in-flight drain,
- * session generation filtering, and failed init/start flag resets.
+ * Tests for the WebRtcAudioRecord nativeDataIsRecorded delivery gate, uninterruptible bounded
+ * in-flight drain, session generation filtering, and failed init/start flag resets.
  */
 @RunWith(AndroidJUnit4.class)
 @Config(manifest = Config.NONE, sdk = Build.VERSION_CODES.O)
 public class WebRtcAudioRecordNativeReportGateTest {
   private static final int CAPTURE_BUFFER_BYTES = 160;
   private static final long AWAIT_TIMEOUT_MS = 5000;
+  private static final long CALLBACK_WATCHDOG_MS = 10000;
   private static final int SAMPLE_RATE = 8000;
   private static final int CHANNELS = 1;
 
@@ -62,6 +64,7 @@ public class WebRtcAudioRecordNativeReportGateTest {
   private @Nullable Thread activeReaderThread;
   private final List<CountDownLatch> latchesToRelease = new CopyOnWriteArrayList<>();
   private final List<Thread> helperThreads = new CopyOnWriteArrayList<>();
+  private final List<Throwable> readerErrors = new CopyOnWriteArrayList<>();
 
   @Before
   public void setUp() {
@@ -70,39 +73,75 @@ public class WebRtcAudioRecordNativeReportGateTest {
     activeReaderThread = null;
     latchesToRelease.clear();
     helperThreads.clear();
+    readerErrors.clear();
   }
 
   @After
-  public void tearDown() throws Exception {
-    try {
-      for (CountDownLatch latch : latchesToRelease) {
-        while (latch.getCount() > 0) {
-          latch.countDown();
-        }
+  public void tearDown() throws Throwable {
+    Throwable failure = null;
+
+    // 1. Release every tracked latch first so blocked callbacks and helpers can unwind.
+    for (CountDownLatch latch : latchesToRelease) {
+      while (latch.getCount() > 0) {
+        latch.countDown();
       }
-      if (activeRecorder != null) {
-        Thread reader = getReaderThread(activeRecorder);
+    }
+
+    // 2. Join helper threads before stopping the recorder so helpers cannot race teardown.
+    for (Thread helper : helperThreads) {
+      try {
+        helper.join(AWAIT_TIMEOUT_MS);
+        assertFalse("helper thread leaked in tearDown", helper.isAlive());
+      } catch (Throwable t) {
+        failure = recordFailure(failure, t);
+      }
+    }
+
+    // 3. Stop both native and client ownership and join the exact reader thread.
+    if (activeRecorder != null) {
+      WebRtcAudioRecord recorder = activeRecorder;
+      activeRecorder = null;
+      try {
+        Thread reader = getReaderThread(recorder);
         if (reader == null) {
           reader = activeReaderThread;
         }
-        invokeStopRecording(activeRecorder);
-        activeRecorder.stopRecordingIfNeeded();
+        invokeStopRecording(recorder);
+        recorder.stopRecordingIfNeeded();
         if (reader != null) {
           reader.join(AWAIT_TIMEOUT_MS);
           assertFalse("reader thread leaked in tearDown", reader.isAlive());
         }
-        activeRecorder.setNativeDataCallbackForTesting(null);
-        activeRecorder = null;
+      } catch (Throwable t) {
+        failure = recordFailure(failure, t);
+      } finally {
+        recorder.setNativeDataCallbackForTesting(null);
+        recorder.setAudioThreadUncaughtExceptionHandlerForTesting(null);
         activeReaderThread = null;
       }
-      for (Thread helper : helperThreads) {
-        helper.join(AWAIT_TIMEOUT_MS);
-        assertFalse("helper thread leaked in tearDown", helper.isAlive());
-      }
-    } finally {
+    }
+
+    // 4. Shut down the per-test scheduler.
+    try {
       scheduler.shutdownNow();
       assertTrue("scheduler did not terminate in tearDown",
           scheduler.awaitTermination(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+    } catch (Throwable t) {
+      failure = recordFailure(failure, t);
+    }
+
+    // 5. Propagate any uncaught reader-thread failure to JUnit.
+    if (!readerErrors.isEmpty()) {
+      AssertionError readerFailure =
+          new AssertionError("Uncaught exception on AudioRecordJavaThread", readerErrors.get(0));
+      for (int i = 1; i < readerErrors.size(); i++) {
+        readerFailure.addSuppressed(readerErrors.get(i));
+      }
+      failure = recordFailure(failure, readerFailure);
+    }
+
+    if (failure != null) {
+      throw failure;
     }
   }
 
@@ -149,7 +188,7 @@ public class WebRtcAudioRecordNativeReportGateTest {
     Thread reader = trackReaderThread(recorder);
     awaitTrue("native delivery never ran after startRecording", () -> nativeDeliveries.get() >= 3);
 
-    invokeStopRecording(recorder);
+    assertTrue(invokeStopRecording(recorder));
     awaitThreadExit(reader);
 
     assertEquals(CAPTURE_BUFFER_BYTES, lastBytes.get());
@@ -164,13 +203,14 @@ public class WebRtcAudioRecordNativeReportGateTest {
     CountDownLatch enteredCallback = trackLatch(new CountDownLatch(1));
     CountDownLatch stopReturned = trackLatch(new CountDownLatch(1));
     AtomicBoolean pauseOnce = new AtomicBoolean(false);
+    AtomicBoolean stopResult = new AtomicBoolean(false);
     AtomicReference<Throwable> stopFailure = new AtomicReference<>();
 
     JavaAudioDeviceModule.AudioBufferCallback bufferCallback =
         (buffer, audioFormat, channelCount, sampleRate, bytesRead, captureTimeNs) -> {
       if (pauseOnce.compareAndSet(false, true)) {
         enteredCallback.countDown();
-        awaitLatchUninterruptibly(stopReturned);
+        awaitLatch(stopReturned, CALLBACK_WATCHDOG_MS);
       }
       return captureTimeNs;
     };
@@ -190,7 +230,7 @@ public class WebRtcAudioRecordNativeReportGateTest {
 
     Thread stopper = startHelperThread(() -> {
       try {
-        invokeStopRecording(recorder);
+        stopResult.set(invokeStopRecording(recorder));
       } catch (Throwable t) {
         stopFailure.set(t);
       } finally {
@@ -202,6 +242,7 @@ public class WebRtcAudioRecordNativeReportGateTest {
     if (stopFailure.get() != null) {
       throw new AssertionError("stopRecording threw", stopFailure.get());
     }
+    assertTrue("stopRecording should succeed with no callback in flight", stopResult.get());
 
     int countAfterStop = readsCompleted.get();
     awaitTrue("reader stopped running while client recording was active",
@@ -222,6 +263,7 @@ public class WebRtcAudioRecordNativeReportGateTest {
     CountDownLatch enteredDelivery = trackLatch(new CountDownLatch(1));
     CountDownLatch allowDeliveryExit = trackLatch(new CountDownLatch(1));
     CountDownLatch stopReturned = trackLatch(new CountDownLatch(1));
+    AtomicBoolean stopResult = new AtomicBoolean(false);
     AtomicReference<Throwable> stopFailure = new AtomicReference<>();
 
     WebRtcAudioRecord recorder = createWebRtcAudioRecord(null);
@@ -229,7 +271,7 @@ public class WebRtcAudioRecordNativeReportGateTest {
     recorder.setNativeDataCallbackForTesting((nativePtr, bytes, timestampNs) -> {
       if (nativeDeliveries.incrementAndGet() == 1) {
         enteredDelivery.countDown();
-        awaitLatchUninterruptibly(allowDeliveryExit);
+        awaitLatch(allowDeliveryExit, CALLBACK_WATCHDOG_MS);
       }
     });
     injectRecordingState(recorder, record);
@@ -243,7 +285,7 @@ public class WebRtcAudioRecordNativeReportGateTest {
 
     Thread stopper = startHelperThread(() -> {
       try {
-        invokeStopRecording(recorder);
+        stopResult.set(invokeStopRecording(recorder));
       } catch (Throwable t) {
         stopFailure.set(t);
       } finally {
@@ -251,15 +293,23 @@ public class WebRtcAudioRecordNativeReportGateTest {
       }
     });
 
+    awaitTrue(
+        "stopper never entered drain wait", () -> stopper.getState() == Thread.State.TIMED_WAITING);
     assertFalse("stopRecording returned while native delivery was still in flight",
-        stopReturned.await(100, TimeUnit.MILLISECONDS));
+        stopReturned.await(50, TimeUnit.MILLISECONDS));
 
+    long releaseNs = System.nanoTime();
     allowDeliveryExit.countDown();
     stopper.join(AWAIT_TIMEOUT_MS);
+    long wakeupMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - releaseNs);
+
     assertFalse("stopper thread hung after delivery exited", stopper.isAlive());
     if (stopFailure.get() != null) {
       throw new AssertionError("stopRecording threw", stopFailure.get());
     }
+    assertTrue("stopRecording should succeed once in-flight delivery exits", stopResult.get());
+    assertTrue("stopRecording was not promptly notified on delivery exit: " + wakeupMs + "ms",
+        wakeupMs < 500);
 
     int countAfterStop = readsCompleted.get();
     awaitTrue("reader stopped running while client recording was active",
@@ -272,20 +322,25 @@ public class WebRtcAudioRecordNativeReportGateTest {
   }
 
   @Test
-  public void stopRecording_timesOutWhenNativeDeliveryStalls() throws Exception {
+  public void stopRecording_timesOutWhenNativeDeliveryStalls_andBlocksOverlappingStart()
+      throws Exception {
     AtomicInteger readsCompleted = new AtomicInteger(0);
     AudioRecord record = createFakeRecord(readsCompleted);
 
     CountDownLatch enteredDelivery = trackLatch(new CountDownLatch(1));
     CountDownLatch allowDeliveryExit = trackLatch(new CountDownLatch(1));
+    AtomicBoolean pauseFirstDelivery = new AtomicBoolean(false);
+    AtomicBoolean stopResult = new AtomicBoolean(true);
     AtomicReference<Throwable> stopFailure = new AtomicReference<>();
 
     WebRtcAudioRecord recorder = createWebRtcAudioRecord(null);
     activeRecorder = recorder;
     recorder.setNativeReportDrainTimeoutMsForTesting(150);
     recorder.setNativeDataCallbackForTesting((nativePtr, bytes, timestampNs) -> {
-      enteredDelivery.countDown();
-      awaitLatchUninterruptibly(allowDeliveryExit);
+      if (pauseFirstDelivery.compareAndSet(false, true)) {
+        enteredDelivery.countDown();
+        awaitLatch(allowDeliveryExit, CALLBACK_WATCHDOG_MS);
+      }
     });
     injectRecordingState(recorder, record);
 
@@ -299,22 +354,144 @@ public class WebRtcAudioRecordNativeReportGateTest {
     long startNs = System.nanoTime();
     Thread stopper = startHelperThread(() -> {
       try {
-        invokeStopRecording(recorder);
+        stopResult.set(invokeStopRecording(recorder));
       } catch (Throwable t) {
         stopFailure.set(t);
       }
     });
-    stopper.join(AWAIT_TIMEOUT_MS);
+    stopper.join(2000);
     long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
 
     assertFalse("stopRecording deadlocked on stalled native delivery", stopper.isAlive());
     if (stopFailure.get() != null) {
       throw new AssertionError("stopRecording threw", stopFailure.get());
     }
-    assertTrue("stopRecording returned before bounded drain timeout: " + elapsedMs + "ms",
-        elapsedMs >= 100);
+    assertFalse("stopRecording must return false on drain timeout", stopResult.get());
+    assertTrue("stopRecording returned outside configured 150ms drain window: " + elapsedMs + "ms",
+        elapsedMs >= 100 && elapsedMs < 1000);
+
+    // An overlapping native start must be rejected while the timed-out callback is still in flight.
+    assertFalse("startRecording must fail while previous native delivery is still in flight",
+        invokeStartRecording(recorder));
+
+    int readsBeforeRelease = readsCompleted.get();
+    allowDeliveryExit.countDown();
+    awaitTrue("reader did not resume after stalled callback exited",
+        () -> readsCompleted.get() >= readsBeforeRelease + 1);
+
+    assertTrue("stopRecording should succeed after stalled callback unwinds",
+        invokeStopRecording(recorder));
+    assertTrue(recorder.stopRecordingIfNeeded());
+    awaitThreadExit(reader);
+  }
+
+  @Test
+  public void stopRecording_interruptedThreadStillDrainsAndPreservesInterrupt() throws Exception {
+    AtomicInteger readsCompleted = new AtomicInteger(0);
+    AudioRecord record = createFakeRecord(readsCompleted);
+
+    CountDownLatch enteredDelivery = trackLatch(new CountDownLatch(1));
+    CountDownLatch allowDeliveryExit = trackLatch(new CountDownLatch(1));
+    AtomicBoolean pauseOnce = new AtomicBoolean(false);
+    AtomicBoolean stopResult = new AtomicBoolean(false);
+    AtomicBoolean sawInterrupted = new AtomicBoolean(false);
+    AtomicReference<Throwable> stopFailure = new AtomicReference<>();
+
+    WebRtcAudioRecord recorder = createWebRtcAudioRecord(null);
+    activeRecorder = recorder;
+    recorder.setNativeDataCallbackForTesting((nativePtr, bytes, timestampNs) -> {
+      if (pauseOnce.compareAndSet(false, true)) {
+        enteredDelivery.countDown();
+        awaitLatch(allowDeliveryExit, CALLBACK_WATCHDOG_MS);
+      }
+    });
+    injectRecordingState(recorder, record);
+
+    assertTrue(invokeStartRecording(recorder));
+    assertTrue(recorder.startRecordingIfNeeded());
+    Thread reader = trackReaderThread(recorder);
+
+    assertTrue("reader never entered native delivery",
+        enteredDelivery.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+
+    Thread stopper = startHelperThread(() -> {
+      Thread.currentThread().interrupt();
+      try {
+        stopResult.set(invokeStopRecording(recorder));
+        sawInterrupted.set(Thread.currentThread().isInterrupted());
+      } catch (Throwable t) {
+        stopFailure.set(t);
+      }
+    });
+
+    awaitTrue("already-interrupted stopper bypassed drain wait",
+        () -> stopper.getState() == Thread.State.TIMED_WAITING);
 
     allowDeliveryExit.countDown();
+    stopper.join(AWAIT_TIMEOUT_MS);
+    assertFalse("interrupted stopper hung", stopper.isAlive());
+    if (stopFailure.get() != null) {
+      throw new AssertionError("stopRecording threw", stopFailure.get());
+    }
+    assertTrue("interrupted stopRecording should still drain and succeed", stopResult.get());
+    assertTrue("stopRecording must preserve thread interrupt status", sawInterrupted.get());
+
+    assertTrue(recorder.stopRecordingIfNeeded());
+    awaitThreadExit(reader);
+  }
+
+  @Test
+  public void stopRecording_reentrantFromNativeDelivery_doesNotDeadlock() throws Exception {
+    AtomicInteger readsCompleted = new AtomicInteger(0);
+    AudioRecord record = createFakeRecord(readsCompleted);
+
+    CountDownLatch reentrantDone = trackLatch(new CountDownLatch(1));
+    AtomicBoolean triggerOnce = new AtomicBoolean(false);
+    AtomicBoolean reentrantStopResult = new AtomicBoolean(true);
+    AtomicLong reentrantElapsedMs = new AtomicLong(-1);
+    AtomicReference<Throwable> reentrantFailure = new AtomicReference<>();
+
+    WebRtcAudioRecord recorder = createWebRtcAudioRecord(null);
+    activeRecorder = recorder;
+    recorder.setNativeReportDrainTimeoutMsForTesting(150);
+    recorder.setNativeDataCallbackForTesting((nativePtr, bytes, timestampNs) -> {
+      if (triggerOnce.compareAndSet(false, true)) {
+        long startNs = System.nanoTime();
+        Thread worker = startHelperThread(() -> {
+          try {
+            reentrantStopResult.set(invokeStopRecording(recorder));
+          } catch (Throwable t) {
+            reentrantFailure.set(t);
+          }
+        });
+        try {
+          worker.join(2000);
+          reentrantElapsedMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
+          assertFalse("reentrant stopRecording deadlocked", worker.isAlive());
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new AssertionError(e);
+        } finally {
+          reentrantDone.countDown();
+        }
+      }
+    });
+    injectRecordingState(recorder, record);
+
+    assertTrue(invokeStartRecording(recorder));
+    assertTrue(recorder.startRecordingIfNeeded());
+    Thread reader = trackReaderThread(recorder);
+
+    assertTrue("reentrant callback never finished",
+        reentrantDone.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+    if (reentrantFailure.get() != null) {
+      throw new AssertionError("reentrant stopRecording threw", reentrantFailure.get());
+    }
+    assertFalse("reentrant stopRecording should report drain timeout", reentrantStopResult.get());
+    assertTrue("reentrant stopRecording exceeded bounded timeout: " + reentrantElapsedMs.get(),
+        reentrantElapsedMs.get() >= 100 && reentrantElapsedMs.get() < 1000);
+
+    assertTrue(invokeStopRecording(recorder));
     assertTrue(recorder.stopRecordingIfNeeded());
     awaitThreadExit(reader);
   }
@@ -336,7 +513,7 @@ public class WebRtcAudioRecordNativeReportGateTest {
         (buffer, audioFormat, channelCount, sampleRate, bytesRead, captureTimeNs) -> {
       if (pauseFirstFrame.compareAndSet(false, true)) {
         enteredFirstBuffer.countDown();
-        awaitLatchUninterruptibly(allowFirstBufferExit);
+        awaitLatch(allowFirstBufferExit, CALLBACK_WATCHDOG_MS);
         return sessionATimestamp;
       }
       return sessionBTimestamp;
@@ -355,19 +532,83 @@ public class WebRtcAudioRecordNativeReportGateTest {
     assertTrue("reader never paused in session A buffer callback",
         enteredFirstBuffer.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS));
 
-    invokeStopRecording(recorder);
+    assertTrue(invokeStopRecording(recorder));
     assertTrue(invokeStartRecording(recorder));
 
     allowFirstBufferExit.countDown();
     awaitTrue("session B never delivered frames after restart",
         () -> deliveredTimestamps.contains(sessionBTimestamp));
 
-    invokeStopRecording(recorder);
+    assertTrue(invokeStopRecording(recorder));
     assertTrue(recorder.stopRecordingIfNeeded());
     awaitThreadExit(reader);
 
     assertFalse("stale session A frame entered session B: " + deliveredTimestamps,
         deliveredTimestamps.contains(sessionATimestamp));
+  }
+
+  @Test
+  public void stopAndRapidRestart_dropsFrameReadDuringInactiveInterval() throws Exception {
+    final long sessionATimestamp = 1001L;
+    final long inactiveTimestamp = 2002L;
+    final long sessionBTimestamp = 3003L;
+
+    AtomicInteger readsCompleted = new AtomicInteger(0);
+    AudioRecord record = createFakeRecord(readsCompleted);
+
+    CountDownLatch enteredInactiveBuffer = trackLatch(new CountDownLatch(1));
+    CountDownLatch allowInactiveBufferExit = trackLatch(new CountDownLatch(1));
+    AtomicBoolean armInactivePause = new AtomicBoolean(false);
+    AtomicBoolean pausedInactiveOnce = new AtomicBoolean(false);
+    AtomicBoolean sessionBStarted = new AtomicBoolean(false);
+    List<Long> deliveredTimestamps = new CopyOnWriteArrayList<>();
+
+    JavaAudioDeviceModule.AudioBufferCallback bufferCallback =
+        (buffer, audioFormat, channelCount, sampleRate, bytesRead, captureTimeNs) -> {
+      if (armInactivePause.get() && pausedInactiveOnce.compareAndSet(false, true)) {
+        enteredInactiveBuffer.countDown();
+        awaitLatch(allowInactiveBufferExit, CALLBACK_WATCHDOG_MS);
+        return inactiveTimestamp;
+      }
+      return sessionBStarted.get() ? sessionBTimestamp : sessionATimestamp;
+    };
+
+    WebRtcAudioRecord recorder = createWebRtcAudioRecord(bufferCallback);
+    activeRecorder = recorder;
+    recorder.setNativeDataCallbackForTesting(
+        (nativePtr, bytes, timestampNs) -> deliveredTimestamps.add(timestampNs));
+    injectRecordingState(recorder, record);
+
+    assertTrue(invokeStartRecording(recorder));
+    assertTrue(recorder.startRecordingIfNeeded());
+    Thread reader = trackReaderThread(recorder);
+
+    awaitTrue(
+        "session A never delivered a frame", () -> deliveredTimestamps.contains(sessionATimestamp));
+
+    assertTrue(invokeStopRecording(recorder));
+    // Wait for strictly post-stop loop iterations before arming the inactive-interval pause.
+    int readsAtStop = readsCompleted.get();
+    awaitTrue("reader did not advance during inactive interval",
+        () -> readsCompleted.get() >= readsAtStop + 2);
+    armInactivePause.set(true);
+
+    assertTrue("reader never paused during inactive interval",
+        enteredInactiveBuffer.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+
+    sessionBStarted.set(true);
+    assertTrue(invokeStartRecording(recorder));
+
+    allowInactiveBufferExit.countDown();
+    awaitTrue("session B never delivered frames after restart",
+        () -> deliveredTimestamps.contains(sessionBTimestamp));
+
+    assertTrue(invokeStopRecording(recorder));
+    assertTrue(recorder.stopRecordingIfNeeded());
+    awaitThreadExit(reader);
+
+    assertFalse("inactive-interval frame entered session B: " + deliveredTimestamps,
+        deliveredTimestamps.contains(inactiveTimestamp));
   }
 
   /**
@@ -400,6 +641,8 @@ public class WebRtcAudioRecordNativeReportGateTest {
 
     assertEquals(-1, invokeInitRecording(recorder, SAMPLE_RATE, CHANNELS));
     assertEquals(2, initErrors.size());
+    assertTrue("unexpected first init error: " + initErrors.get(0),
+        initErrors.get(0).contains("backing array"));
     assertFalse("second initRecording was rejected as a duplicate call: " + initErrors,
         initErrors.get(1).contains("called twice"));
   }
@@ -416,6 +659,14 @@ public class WebRtcAudioRecordNativeReportGateTest {
     assertFalse("nativeCalledStartRecording stayed true after failed startRecording",
         getAtomicBoolean(recorder, "nativeCalledStartRecording"));
     assertFalse(invokeStartRecording(recorder));
+  }
+
+  private static Throwable recordFailure(@Nullable Throwable current, Throwable next) {
+    if (current == null) {
+      return next;
+    }
+    current.addSuppressed(next);
+    return current;
   }
 
   private CountDownLatch trackLatch(CountDownLatch latch) {
@@ -436,9 +687,9 @@ public class WebRtcAudioRecordNativeReportGateTest {
     return thread;
   }
 
-  private static void awaitLatchUninterruptibly(CountDownLatch latch) {
+  private static void awaitLatch(CountDownLatch latch, long timeoutMs) {
     try {
-      assertTrue("latch timed out", latch.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+      assertTrue("latch timed out", latch.await(timeoutMs, TimeUnit.MILLISECONDS));
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new AssertionError(e);
@@ -490,11 +741,14 @@ public class WebRtcAudioRecordNativeReportGateTest {
       @Nullable JavaAudioDeviceModule.AudioRecordErrorCallback errorCallback) {
     Context context = RuntimeEnvironment.getApplication();
     AudioManager audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-    return new WebRtcAudioRecord(context, scheduler, audioManager,
+    WebRtcAudioRecord recorder = new WebRtcAudioRecord(context, scheduler, audioManager,
         WebRtcAudioRecord.DEFAULT_AUDIO_SOURCE, WebRtcAudioRecord.DEFAULT_AUDIO_FORMAT,
         errorCallback, null /* stateCallback */, null /* audioSamplesReadyCallback */,
         bufferCallback, false /* isAcousticEchoCancelerSupported */,
         false /* isNoiseSuppressorSupported */, SAMPLE_RATE, CHANNELS);
+    recorder.setAudioThreadUncaughtExceptionHandlerForTesting(
+        (thread, throwable) -> readerErrors.add(throwable));
+    return recorder;
   }
 
   private static void injectRecordingState(WebRtcAudioRecord recorder, AudioRecord record)
@@ -548,10 +802,10 @@ public class WebRtcAudioRecordNativeReportGateTest {
     return (boolean) method.invoke(instance);
   }
 
-  private static void invokeStopRecording(WebRtcAudioRecord instance) throws Exception {
+  private static boolean invokeStopRecording(WebRtcAudioRecord instance) throws Exception {
     Method method = WebRtcAudioRecord.class.getDeclaredMethod("stopRecording");
     method.setAccessible(true);
-    method.invoke(instance);
+    return (boolean) method.invoke(instance);
   }
 
   private static void awaitTrue(String message, Supplier<Boolean> condition)

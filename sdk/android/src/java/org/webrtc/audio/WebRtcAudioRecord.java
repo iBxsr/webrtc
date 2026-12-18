@@ -110,6 +110,8 @@ class WebRtcAudioRecord {
   private long nativeReportGeneration;
   private volatile long nativeReportDrainTimeoutMs = AUDIO_RECORD_THREAD_JOIN_TIMEOUT_MS;
   private volatile @Nullable NativeDataCallback nativeDataCallbackForTesting;
+  private volatile @Nullable Thread.UncaughtExceptionHandler
+      audioThreadUncaughtExceptionHandlerForTesting;
   private @Nullable AudioRecordThread audioThread;
   private @Nullable AudioDeviceInfo preferredDevice;
 
@@ -778,6 +780,11 @@ class WebRtcAudioRecord {
           }
         }
         audioThread = new AudioRecordThread("AudioRecordJavaThread");
+        Thread.UncaughtExceptionHandler exceptionHandler =
+            audioThreadUncaughtExceptionHandlerForTesting;
+        if (exceptionHandler != null) {
+          audioThread.setUncaughtExceptionHandler(exceptionHandler);
+        }
         audioThread.start();
         scheduleLogRecordingConfigurationsTask(audioRecord);
         return true;
@@ -887,6 +894,11 @@ class WebRtcAudioRecord {
 
   void setNativeReportDrainTimeoutMsForTesting(long timeoutMs) {
     this.nativeReportDrainTimeoutMs = timeoutMs;
+  }
+
+  void setAudioThreadUncaughtExceptionHandlerForTesting(
+      @Nullable Thread.UncaughtExceptionHandler handler) {
+    this.audioThreadUncaughtExceptionHandlerForTesting = handler;
   }
 
   private void deliverNativeData(int bytes, long captureTimestampNs) {
