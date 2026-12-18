@@ -102,13 +102,26 @@ public class WebRtcAudioRecordNativeReportGateTest {
     if (activeRecorder != null) {
       WebRtcAudioRecord recorder = activeRecorder;
       activeRecorder = null;
+      Thread reader = activeReaderThread;
       try {
-        Thread reader = getReaderThread(recorder);
-        if (reader == null) {
-          reader = activeReaderThread;
+        Thread currentReader = getReaderThread(recorder);
+        if (currentReader != null) {
+          reader = currentReader;
         }
+      } catch (Throwable t) {
+        failure = recordFailure(failure, t);
+      }
+      try {
         invokeStopRecording(recorder);
+      } catch (Throwable t) {
+        failure = recordFailure(failure, t);
+      }
+      try {
         recorder.stopRecordingIfNeeded();
+      } catch (Throwable t) {
+        failure = recordFailure(failure, t);
+      }
+      try {
         if (reader != null) {
           reader.join(AWAIT_TIMEOUT_MS);
           assertFalse("reader thread leaked in tearDown", reader.isAlive());
@@ -288,6 +301,7 @@ public class WebRtcAudioRecordNativeReportGateTest {
   public void stopRecording_timesOutWhenNativeDeliveryStalls_andBlocksOverlappingStart()
       throws Exception {
     AtomicInteger readsCompleted = new AtomicInteger(0);
+    AtomicInteger nativeDeliveries = new AtomicInteger(0);
 
     CountDownLatch enteredDelivery = trackLatch(new CountDownLatch(1));
     CountDownLatch allowDeliveryExit = trackLatch(new CountDownLatch(1));
@@ -295,6 +309,7 @@ public class WebRtcAudioRecordNativeReportGateTest {
 
     WebRtcAudioRecord recorder = createReadyRecorder(
         null, createFakeRecord(readsCompleted), (nativePtr, bytes, timestampNs) -> {
+          nativeDeliveries.incrementAndGet();
           if (pauseFirstDelivery.compareAndSet(false, true)) {
             enteredDelivery.countDown();
             awaitLatch("stalled delivery was not released before watchdog", allowDeliveryExit,
@@ -319,7 +334,11 @@ public class WebRtcAudioRecordNativeReportGateTest {
     assertTrue("stopRecording returned outside configured 150ms drain window: " + elapsedMs + "ms",
         elapsedMs >= 100 && elapsedMs < 1000);
 
-    // An overlapping native start must be rejected while the timed-out callback is still in flight.
+    // Overlapping native init and start must both fail while the timed-out callback is in flight.
+    assertEquals("initRecording must fail while previous native delivery is still in flight", -1,
+        invokeInitRecording(recorder, SAMPLE_RATE, CHANNELS));
+    assertFalse("nativeCalledInitRecording stayed true after timed-out initRecording",
+        getAtomicBoolean(recorder, "nativeCalledInitRecording"));
     assertFalse("startRecording must fail while previous native delivery is still in flight",
         invokeStartRecording(recorder));
 
@@ -328,8 +347,12 @@ public class WebRtcAudioRecordNativeReportGateTest {
     awaitTrue("reader did not resume after stalled callback exited",
         () -> readsCompleted.get() >= readsBeforeRelease + 1);
 
-    assertTrue("stopRecording should succeed after stalled callback unwinds",
-        invokeStopRecording(recorder));
+    // Restart must recover directly once the stalled callback exits, without another stop call.
+    assertTrue("startRecording should succeed directly after stalled callback unwinds",
+        invokeStartRecording(recorder));
+    awaitTrue("restarted session did not deliver native frames", () -> nativeDeliveries.get() >= 2);
+
+    assertTrue(invokeStopRecording(recorder));
     assertTrue(recorder.stopRecordingIfNeeded());
     awaitThreadExit(reader);
   }
@@ -423,24 +446,27 @@ public class WebRtcAudioRecordNativeReportGateTest {
 
   @Test
   public void stopAndRapidRestart_dropsFrameReadBeforeStop() throws Exception {
-    final long sessionATimestamp = 1001L;
+    final long sessionAWarmupTimestamp = 1000L;
+    final long sessionAPausedTimestamp = 1001L;
     final long sessionBTimestamp = 2002L;
 
     AtomicInteger readsCompleted = new AtomicInteger(0);
-    CountDownLatch enteredFirstBuffer = trackLatch(new CountDownLatch(1));
-    CountDownLatch allowFirstBufferExit = trackLatch(new CountDownLatch(1));
-    AtomicBoolean pauseFirstFrame = new AtomicBoolean(false);
+    CountDownLatch enteredPausedBuffer = trackLatch(new CountDownLatch(1));
+    CountDownLatch allowPausedBufferExit = trackLatch(new CountDownLatch(1));
+    AtomicBoolean armSessionAPause = new AtomicBoolean(false);
+    AtomicBoolean pausedSessionAOnce = new AtomicBoolean(false);
+    AtomicBoolean sessionBStarted = new AtomicBoolean(false);
     List<Long> deliveredTimestamps = new CopyOnWriteArrayList<>();
 
     JavaAudioDeviceModule.AudioBufferCallback bufferCallback =
         (buffer, audioFormat, channelCount, sampleRate, bytesRead, captureTimeNs) -> {
-      if (pauseFirstFrame.compareAndSet(false, true)) {
-        enteredFirstBuffer.countDown();
-        awaitLatch("session A buffer was not released before watchdog", allowFirstBufferExit,
+      if (armSessionAPause.get() && pausedSessionAOnce.compareAndSet(false, true)) {
+        enteredPausedBuffer.countDown();
+        awaitLatch("session A buffer was not released before watchdog", allowPausedBufferExit,
             CALLBACK_WATCHDOG_MS);
-        return sessionATimestamp;
+        return sessionAPausedTimestamp;
       }
-      return sessionBTimestamp;
+      return sessionBStarted.get() ? sessionBTimestamp : sessionAWarmupTimestamp;
     };
 
     WebRtcAudioRecord recorder =
@@ -451,13 +477,20 @@ public class WebRtcAudioRecordNativeReportGateTest {
     assertTrue(recorder.startRecordingIfNeeded());
     Thread reader = trackReaderThread(recorder);
 
+    // Wait for one session A delivery first so the paused frame is guaranteed to hold
+    // session A's active session ID rather than NO_SESSION.
+    awaitTrue("session A never delivered a warmup frame",
+        () -> deliveredTimestamps.contains(sessionAWarmupTimestamp));
+    armSessionAPause.set(true);
+
     awaitLatch(
-        "reader never paused in session A buffer callback", enteredFirstBuffer, AWAIT_TIMEOUT_MS);
+        "reader never paused in session A buffer callback", enteredPausedBuffer, AWAIT_TIMEOUT_MS);
 
     assertTrue(invokeStopRecording(recorder));
+    sessionBStarted.set(true);
     assertTrue(invokeStartRecording(recorder));
 
-    allowFirstBufferExit.countDown();
+    allowPausedBufferExit.countDown();
     awaitTrue("session B never delivered frames after restart",
         () -> deliveredTimestamps.contains(sessionBTimestamp));
 
@@ -466,7 +499,7 @@ public class WebRtcAudioRecordNativeReportGateTest {
     awaitThreadExit(reader);
 
     assertFalse("stale session A frame entered session B: " + deliveredTimestamps,
-        deliveredTimestamps.contains(sessionATimestamp));
+        deliveredTimestamps.contains(sessionAPausedTimestamp));
   }
 
   @Test
