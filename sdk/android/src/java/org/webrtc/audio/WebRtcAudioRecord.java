@@ -102,6 +102,7 @@ class WebRtcAudioRecord {
   private volatile @Nullable AudioRecord audioRecord;
 
   private final Object audioThreadStateLock = new Object();
+  private final Object nativeReportLock = new Object();
   private @Nullable AudioRecordThread audioThread;
   private @Nullable AudioDeviceInfo preferredDevice;
 
@@ -169,10 +170,8 @@ class WebRtcAudioRecord {
       while (keepAlive) {
         long captureTimeNs = 0;
         AudioRecord audioRecord;
-        boolean shouldReportData;
         synchronized (audioRecordStateLock) {
           audioRecord = WebRtcAudioRecord.this.audioRecord;
-          shouldReportData = nativeCalledInitRecording.get();
         }
         // Re-check after the snapshot: a stop may have completed while this
         // thread waited at the monitor, and a subsequent start may already
@@ -299,11 +298,13 @@ class WebRtcAudioRecord {
           bytesRead = byteBuffer.capacity();
         }
 
-        // It's possible we've been shut down during the read, and stopRecording() tried and
-        // failed to join this thread. To be a bit safer, try to avoid calling any native methods
-        // in case they've been unregistered after stopRecording() returned.
-        if (keepAlive && shouldReportData) {
-          nativeDataIsRecorded(nativeAudioRecord, bytesRead, captureTimeNs);
+        // Gate native delivery on nativeCalledStartRecording under nativeReportLock so
+        // prewarmed reads during InitRecording and reads racing native stopRecording()
+        // never reach AudioRecordJni::DataIsRecorded with an unset or cleared buffer.
+        synchronized (nativeReportLock) {
+          if (keepAlive && nativeCalledStartRecording.get()) {
+            nativeDataIsRecorded(nativeAudioRecord, bytesRead, captureTimeNs);
+          }
         }
         if (audioSamplesReadyCallback != null) {
           // Copy the entire byte buffer array. The start of the byteBuffer is not necessarily
@@ -705,14 +706,20 @@ class WebRtcAudioRecord {
 
   @CalledByNative
   private boolean startRecording() {
-    if (!nativeCalledStartRecording.compareAndSet(false, true)) {
-      throw new IllegalStateException("startRecording called twice without stopRecording");
-    }
-    if (audioThread == null) {
-      synchronized(audioRecordStateLock) {
-        synchronized (audioThreadStateLock) {
-          if (audioThread == null) {
-            return startRecordingImpl();
+    Logging.d(TAG, "startRecording");
+    synchronized (nativeReportLock) {
+      synchronized (audioRecordStateLock) {
+        if (!nativeCalledStartRecording.compareAndSet(false, true)) {
+          throw new IllegalStateException("startRecording called twice without stopRecording");
+        }
+        if (audioThread == null) {
+          synchronized (audioThreadStateLock) {
+            if (audioThread == null) {
+              if (!startRecordingImpl()) {
+                nativeCalledStartRecording.set(false);
+                return false;
+              }
+            }
           }
         }
       }
@@ -776,9 +783,11 @@ class WebRtcAudioRecord {
   @CalledByNative
   private boolean stopRecording() {
     Logging.d(TAG, "stopRecording");
-    synchronized(audioRecordStateLock) {
-      nativeCalledStartRecording.set(false);
-      nativeCalledInitRecording.set(false);
+    synchronized (nativeReportLock) {
+      synchronized (audioRecordStateLock) {
+        nativeCalledStartRecording.set(false);
+        nativeCalledInitRecording.set(false);
+      }
     }
     return stopRecordingIfNeededImpl();
   }
