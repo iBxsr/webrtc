@@ -108,6 +108,8 @@ class WebRtcAudioRecord {
   private boolean nativeReportingActive;
   private int nativeReportsInFlight;
   private long nativeReportGeneration;
+  private volatile long nativeReportDrainTimeoutMs = AUDIO_RECORD_THREAD_JOIN_TIMEOUT_MS;
+  private volatile @Nullable NativeDataCallback nativeDataCallbackForTesting;
   private @Nullable AudioRecordThread audioThread;
   private @Nullable AudioDeviceInfo preferredDevice;
 
@@ -310,7 +312,7 @@ class WebRtcAudioRecord {
         // Enter the native delivery gate without holding nativeReportLock across JNI.
         if (keepAlive && enterNativeReport(reportGeneration)) {
           try {
-            nativeDataIsRecorded(nativeAudioRecord, bytesRead, captureTimeNs);
+            deliverNativeData(bytesRead, captureTimeNs);
           } finally {
             exitNativeReport();
           }
@@ -840,10 +842,32 @@ class WebRtcAudioRecord {
     }
   }
 
+  // Package-private test hook. Production calls forward directly to JNI.
+  interface NativeDataCallback {
+    void onData(long nativeAudioRecordJni, int bytes, long captureTimestampNs);
+  }
+
+  void setNativeDataCallbackForTesting(@Nullable NativeDataCallback callback) {
+    this.nativeDataCallbackForTesting = callback;
+  }
+
+  void setNativeReportDrainTimeoutMsForTesting(long timeoutMs) {
+    this.nativeReportDrainTimeoutMs = timeoutMs;
+  }
+
+  private void deliverNativeData(int bytes, long captureTimestampNs) {
+    NativeDataCallback callback = nativeDataCallbackForTesting;
+    if (callback != null) {
+      callback.onData(nativeAudioRecord, bytes, captureTimestampNs);
+      return;
+    }
+    nativeDataIsRecorded(nativeAudioRecord, bytes, captureTimestampNs);
+  }
+
   @CalledByNative
   private boolean stopRecording() {
     Logging.d(TAG, "stopRecording");
-    if (!closeNativeReportingAndDrain(AUDIO_RECORD_THREAD_JOIN_TIMEOUT_MS)) {
+    if (!closeNativeReportingAndDrain(nativeReportDrainTimeoutMs)) {
       Logging.e(TAG, "Timed out waiting for in-flight nativeDataIsRecorded to finish");
       WebRtcAudioUtils.logAudioState(TAG, context, audioManager);
     }
