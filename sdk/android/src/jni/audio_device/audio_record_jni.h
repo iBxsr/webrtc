@@ -13,6 +13,7 @@
 
 #include <jni.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -124,7 +125,7 @@ class AudioRecordJni : public AudioInput {
   const int total_delay_ms_;
 
   // Cached copy of address to direct audio buffer owned by `j_audio_record_`.
-  void* direct_buffer_address_;
+  std::atomic<void*> direct_buffer_address_;
 
   // Number of bytes in the direct audio buffer owned by `j_audio_record_`.
   size_t direct_buffer_capacity_in_bytes_;
@@ -133,7 +134,7 @@ class AudioRecordJni : public AudioInput {
   // one sample of PCM mono data at 16 bits per sample. Hence, each audio
   // frame contains 2 bytes (given that the Java layer only supports mono).
   // Example: 480 for 48000 Hz or 441 for 44100 Hz.
-  size_t frames_per_buffer_;
+  std::atomic<size_t> frames_per_buffer_;
 
   bool initialized_;
 
