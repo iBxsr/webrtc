@@ -102,9 +102,12 @@ class WebRtcAudioRecord {
   private volatile @Nullable AudioRecord audioRecord;
 
   private final Object audioThreadStateLock = new Object();
-  // Serializes nativeDataIsRecorded() against native startRecording() and stopRecording().
-  // Lock order: nativeReportLock -> audioRecordStateLock -> audioThreadStateLock.
+  // Leaf monitor guarding native delivery state. Never held across JNI or
+  // nested with audioRecordStateLock/audioThreadStateLock.
   private final Object nativeReportLock = new Object();
+  private boolean nativeReportingActive;
+  private int nativeReportsInFlight;
+  private long nativeReportGeneration;
   private @Nullable AudioRecordThread audioThread;
   private @Nullable AudioDeviceInfo preferredDevice;
 
@@ -256,6 +259,10 @@ class WebRtcAudioRecord {
         
         activeRecord = audioRecord;
 
+        // Snapshot before read()/onBuffer() so a frame captured before native
+        // stopRecording() cannot be delivered into a subsequent session.
+        final long reportGeneration = snapshotNativeReportGeneration();
+
         int bytesRead = 0;
         if (audioRecord != null) {
           bytesRead = audioRecord.read(byteBuffer, byteBuffer.capacity());
@@ -300,12 +307,12 @@ class WebRtcAudioRecord {
           bytesRead = byteBuffer.capacity();
         }
 
-        // Gate native delivery on nativeCalledStartRecording under nativeReportLock so
-        // prewarmed reads during InitRecording and reads racing native stopRecording()
-        // never reach AudioRecordJni::DataIsRecorded with an unset or cleared buffer.
-        synchronized (nativeReportLock) {
-          if (keepAlive && nativeCalledStartRecording.get()) {
+        // Enter the native delivery gate without holding nativeReportLock across JNI.
+        if (keepAlive && enterNativeReport(reportGeneration)) {
+          try {
             nativeDataIsRecorded(nativeAudioRecord, bytesRead, captureTimeNs);
+          } finally {
+            exitNativeReport();
           }
         }
         if (audioSamplesReadyCallback != null) {
@@ -714,28 +721,23 @@ class WebRtcAudioRecord {
   @CalledByNative
   private boolean startRecording() {
     Logging.d(TAG, "startRecording");
-    synchronized (nativeReportLock) {
-      synchronized (audioRecordStateLock) {
-        if (!nativeCalledStartRecording.compareAndSet(false, true)) {
-          throw new IllegalStateException("startRecording called twice without stopRecording");
-        }
-        if (audioThread == null) {
-          synchronized (audioThreadStateLock) {
-            if (audioThread == null) {
-              if (!startRecordingImpl()) {
-                nativeCalledStartRecording.set(false);
-                return false;
-              }
-            }
-          }
-        }
+    synchronized (audioRecordStateLock) {
+      if (!nativeCalledStartRecording.compareAndSet(false, true)) {
+        throw new IllegalStateException("startRecording called twice without stopRecording");
       }
+      if (audioThread == null && !startRecordingImpl()) {
+        nativeCalledStartRecording.set(false);
+        return false;
+      }
+    }
+    synchronized (nativeReportLock) {
+      nativeReportingActive = true;
     }
     return true;
   }
 
   private boolean startRecordingImpl() {
-    Logging.d(TAG, "startRecording");
+    Logging.d(TAG, "startRecordingImpl");
     synchronized (audioRecordStateLock) {
       synchronized (audioThreadStateLock) {
         assertTrue(audioThread == null);
@@ -787,14 +789,67 @@ class WebRtcAudioRecord {
     return stopRecordingIfNeededImpl();
   }
 
+  private long snapshotNativeReportGeneration() {
+    synchronized (nativeReportLock) {
+      return nativeReportGeneration;
+    }
+  }
+
+  private boolean enterNativeReport(long expectedGeneration) {
+    synchronized (nativeReportLock) {
+      if (!nativeReportingActive || expectedGeneration != nativeReportGeneration) {
+        return false;
+      }
+      nativeReportsInFlight++;
+      return true;
+    }
+  }
+
+  private void exitNativeReport() {
+    synchronized (nativeReportLock) {
+      nativeReportsInFlight--;
+      if (nativeReportsInFlight == 0) {
+        nativeReportLock.notifyAll();
+      }
+    }
+  }
+
+  // Closes the native delivery gate, advances the session generation so frames
+  // read before this stop cannot enter a later start, and waits up to timeoutMs
+  // for any in-flight nativeDataIsRecorded() call to finish.
+  private boolean closeNativeReportingAndDrain(long timeoutMs) {
+    synchronized (nativeReportLock) {
+      nativeReportingActive = false;
+      nativeReportGeneration++;
+      long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+      while (nativeReportsInFlight > 0) {
+        long remainingNs = deadlineNs - System.nanoTime();
+        if (remainingNs <= 0) {
+          return false;
+        }
+        long waitMs = remainingNs / 1_000_000L;
+        int waitNanos = (int) (remainingNs % 1_000_000L);
+        try {
+          nativeReportLock.wait(waitMs, waitNanos);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return nativeReportsInFlight == 0;
+        }
+      }
+      return true;
+    }
+  }
+
   @CalledByNative
   private boolean stopRecording() {
     Logging.d(TAG, "stopRecording");
-    synchronized (nativeReportLock) {
-      synchronized (audioRecordStateLock) {
-        nativeCalledStartRecording.set(false);
-        nativeCalledInitRecording.set(false);
-      }
+    if (!closeNativeReportingAndDrain(AUDIO_RECORD_THREAD_JOIN_TIMEOUT_MS)) {
+      Logging.e(TAG, "Timed out waiting for in-flight nativeDataIsRecorded to finish");
+      WebRtcAudioUtils.logAudioState(TAG, context, audioManager);
+    }
+    synchronized (audioRecordStateLock) {
+      nativeCalledStartRecording.set(false);
+      nativeCalledInitRecording.set(false);
     }
     return stopRecordingIfNeededImpl();
   }
