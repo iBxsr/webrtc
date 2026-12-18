@@ -133,11 +133,11 @@ int32_t AudioRecordJni::InitRecording() {
     return -1;
   }
   const size_t frames = static_cast<size_t>(frames_per_buffer);
-  frames_per_buffer_.store(frames, std::memory_order_release);
   RTC_LOG(LS_INFO) << "frames_per_buffer: " << frames;
   const size_t bytes_per_frame = audio_parameters_.channels() * sizeof(int16_t);
   RTC_CHECK_EQ(direct_buffer_capacity_in_bytes_, frames * bytes_per_frame);
   RTC_CHECK_EQ(frames, audio_parameters_.frames_per_10ms_buffer());
+  RTC_CHECK_EQ(frames, frames_per_buffer_.load(std::memory_order_relaxed));
   initialized_ = true;
   return 0;
 }
