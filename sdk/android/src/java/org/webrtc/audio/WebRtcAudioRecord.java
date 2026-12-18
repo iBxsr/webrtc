@@ -536,8 +536,12 @@ class WebRtcAudioRecord {
         return -1;
       }
   
-      if (audioRecord == null){
-        return initRecordingImpl(sampleRate, channels, true);
+      if (audioRecord == null) {
+        final int framesPerBuffer = initRecordingImpl(sampleRate, channels, true);
+        if (framesPerBuffer < 0) {
+          nativeCalledInitRecording.set(false);
+        }
+        return framesPerBuffer;
       }
 
       // initRecording was already called previously by client.
