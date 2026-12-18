@@ -288,7 +288,6 @@ void AudioRecordJni::CacheDirectBufferAddress(
   frames_per_buffer_.store(frames, std::memory_order_release);
   direct_buffer_address_.store(direct_buffer_address,
                                std::memory_order_release);
-  RTC_LOG(LS_INFO) << "frames_per_buffer: " << frames;
 }
 
 // This method is called on a high-priority thread from Java. The name of
